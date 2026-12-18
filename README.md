@@ -11,36 +11,103 @@ NAS 本地 `.strm` 影视库自动刮削守护进程：扫描目录、从 TMDB �
 
 > 灵感来自 [LitePan](https://github.com/Ponphil/LitePan) 的 STRM 刮削能力，独立重写的精简版；只做本地 `.strm` 刮削，产物命名与 LitePan 兼容。
 
-## 快速开始
+## 快速开始（照抄即可）
+
+只需要准备两样东西：
+
+1. NAS 上一个已整理好的 `.strm` 影视库目录（下面示例为 `/volume1/影视/strm`，换成你的实际路径）
+2. TMDB API Key（到 [themoviedb.org](https://www.themoviedb.org/) 注册后在 Settings → API 申请；也可以先不填，启动后在面板「设置」里填）
+
+### 方式一：直接写 docker-compose.yml（最简单）
+
+SSH 登录 NAS 后执行：
 
 ```bash
-mkdir -p /volume1/docker/strm-nas && cd /volume1/docker/strm-nas
-curl -fsSLO https://raw.githubusercontent.com/Abson2/strm-nas/main/docker-compose.yml
-curl -fsSLO https://raw.githubusercontent.com/Abson2/strm-nas/main/.env.example
-cp .env.example .env
+mkdir -p /volume1/docker/strm-nas
+cd /volume1/docker/strm-nas
+vi docker-compose.yml
 ```
 
-编辑 `.env`（至少改 `STRM_MEDIA_PATH`，填 `TMDB_API_KEY` 或启动后在面板里填）：
+把下面整段粘进去，**只改 `volumes` 的媒体目录和 `user` 两处**，保存：
 
-```dotenv
-STRM_MEDIA_PATH=/volume1/影视/strm
-STRM_DATA_PATH=./data
-STRM_NAS_PORT=8666
-PUID=1000
-PGID=1000
-TMDB_API_KEY=你的TMDB_KEY
+```yaml
+services:
+  strm-nas:
+    image: abson2/strm-nas:latest
+    container_name: strm-nas
+    restart: unless-stopped
+    ports:
+      - "8666:8666"
+    environment:
+      TMDB_API_KEY: ""
+    user: "1000:1000"
+    volumes:
+      - /volume1/影视/strm:/media    # 改成你的 .strm 影视库根目录
+      - ./data:/app/data             # 数据与回收站，保持默认即可
 ```
 
-启动后访问 `http://NAS的IP:8666`：
+- `user: "1000:1000"`：运行用户/组，必须对媒体目录有写权限；SSH 执行 `id 你的用户名` 查看，群晖常见 `1026:100`，unRAID 常见 `99:100`
+- `TMDB_API_KEY`：可以填 Key，也可以保持 `""`，启动后在面板里填
+
+启动：
 
 ```bash
 docker compose up -d
-docker compose logs -f strm-nas
+docker compose logs -f strm-nas   # 看到「Web 面板已启动」即成功，按 Ctrl+C 退出日志
 ```
 
-首次启动会立即全量扫描并刮削，之后转入「监听 + 定时对账」。面板首页即海报墙，点卡片可看详情、分集、重新匹配 / 重新刮削等。
+浏览器打开 `http://NAS的IP:8666`。首次启动会自动全量扫描并刮削，之后持续监听目录变化。以后升级只需 `docker compose pull && docker compose up -d`。
 
-镜像：`abson2/strm-nas`（[Docker Hub](https://hub.docker.com/r/abson2/strm-nas)，linux/amd64 + arm64，随 GitHub Release 自动构建）。也可下载 [GitHub Releases](https://github.com/Abson2/strm-nas/releases) 的独立二进制运行。
+### 方式二：使用 `.env` 文件（仓库默认文件即此方式）
+
+同目录下 `docker-compose.yml` 内容：
+
+```yaml
+services:
+  strm-nas:
+    image: abson2/strm-nas:${TAG:-latest}
+    container_name: strm-nas
+    restart: unless-stopped
+    ports:
+      - "${STRM_NAS_PORT:-8666}:8666"
+    environment:
+      TMDB_API_KEY: ${TMDB_API_KEY:-}
+    user: "${PUID:-1000}:${PGID:-1000}"
+    volumes:
+      - "${STRM_MEDIA_PATH:-./media}:/media"
+      - "${STRM_DATA_PATH:-./data}:/app/data"
+```
+
+同目录下新建 `.env`，内容：
+
+```dotenv
+# 必改：.strm 影视库根目录
+STRM_MEDIA_PATH=/volume1/影视/strm
+# 数据目录（状态、设置、回收站），默认即可
+STRM_DATA_PATH=./data
+# 面板端口
+STRM_NAS_PORT=8666
+# 运行用户，必须对媒体目录有写权限
+PUID=1000
+PGID=1000
+# 镜像版本：建议固定版本号（如 0.2.0）；latest 跟随最新版
+TAG=latest
+# TMDB Key：可留空，启动后在面板「设置」里填写
+TMDB_API_KEY=
+```
+
+也可以直接下载仓库里的样例文件，改完 `.env` 再启动：
+
+```bash
+curl -fsSLO https://raw.githubusercontent.com/Abson2/strm-nas/main/docker-compose.yml
+curl -fsSLO https://raw.githubusercontent.com/Abson2/strm-nas/main/.env.example
+mv .env.example .env
+docker compose up -d
+```
+
+> 不想用 SSH？群晖 Container Manager、飞牛 Docker、unRAID 的 Compose 面板里新建项目，把上面的 `docker-compose.yml` 和 `.env` 内容分别贴进去即可。
+
+面板首页即海报墙：支持搜索、类型 / 状态 / 目录 / 追更中筛选、作品详情与分集、重新匹配 / 重新刮削、设为完结等。镜像：`abson2/strm-nas`（[Docker Hub](https://hub.docker.com/r/abson2/strm-nas)，linux/amd64 + arm64，随 GitHub Release 自动构建）。也可下载 [GitHub Releases](https://github.com/Abson2/strm-nas/releases) 的独立二进制运行。
 
 ## 环境变量
 
