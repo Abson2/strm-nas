@@ -47,7 +47,7 @@ jobs:
             if [ -n "${goarm:-}" ]; then arch_label="${goarch}v${goarm}"; fi
             name="strm-nas_${VERSION}_${goos}_${arch_label}"
             echo "building ${name}"
-            CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" ${goarm:+GOARM=$goarm} \
+            CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" env ${goarm:+GOARM=$goarm} \
               go build -trimpath -ldflags "-s -w -X main.version=${VERSION}" -o "dist/${name}" ./cmd/strm-nas
             tar -C dist -czf "dist/${name}.tar.gz" "${name}"
             rm -f "dist/${name}"
