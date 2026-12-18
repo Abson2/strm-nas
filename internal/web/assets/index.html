@@ -1,0 +1,203 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>STRM-nas · 刮削面板</title>
+<link rel="stylesheet" href="/assets/style.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <div class="logo">S</div>
+    <div>
+      <h1>STRM-nas</h1>
+      <div class="sub"><span id="rootPath">加载中…</span><span class="ver" id="appVersion"></span></div>
+    </div>
+  </div>
+  <div class="top-actions">
+    <div class="pill" id="statusPill"><i class="dot"></i><span>连接中</span></div>
+    <button class="btn primary" id="btnScan">立即扫描</button>
+    <button class="btn" id="btnSettings">设置</button>
+  </div>
+</header>
+
+<main class="wrap">
+  <section class="stats" id="stats"></section>
+
+  <section class="toolbar">
+    <input id="searchInput" class="input search" type="search" placeholder="搜索标题 / 目录 / TMDB ID" autocomplete="off">
+    <select id="statusFilter" class="select" aria-label="状态筛选">
+      <option value="">全部状态</option>
+      <option value="ok">已完成</option>
+      <option value="miss">待刮削</option>
+      <option value="doubt">存疑</option>
+      <option value="updating">追更中</option>
+      <option value="incomplete">集数异常</option>
+      <option value="manual">手动完成</option>
+    </select>
+    <select id="typeFilter" class="select" aria-label="类型筛选">
+      <option value="">全部类型</option>
+      <option value="movie">电影</option>
+      <option value="tv">剧集</option>
+    </select>
+    <select id="sortSelect" class="select" aria-label="排序">
+      <option value="title_asc">按标题</option>
+      <option value="year_desc">按年份</option>
+      <option value="last_scrape_desc">按最近刮削</option>
+      <option value="status">按状态</option>
+    </select>
+    <button class="btn ghost" id="btnReload">刷新</button>
+  </section>
+
+  <div id="progressBar" class="progress hidden">
+    <div class="spinner"></div>
+    <span id="progressText"></span>
+  </div>
+
+  <section id="grid" class="grid"></section>
+  <div id="empty" class="empty hidden">
+    <div class="empty-icon">🎬</div>
+    <p id="emptyText">还没有作品。把整理好的 .strm 影视目录放进媒体根目录，程序会自动发现并刮削。</p>
+  </div>
+
+  <div class="loadmore"><button id="btnMore" class="btn ghost hidden">加载更多</button></div>
+
+  <details class="logs" id="logsBox">
+    <summary>运行日志 <span class="hint">（最近 200 条）</span></summary>
+    <pre id="logView" class="logview">展开后加载…</pre>
+  </details>
+</main>
+
+<!-- 重新匹配 -->
+<div class="modal hidden" id="modalRematch">
+  <div class="modal-card small">
+    <div class="modal-head">
+      <h3>重新匹配 TMDB</h3>
+      <button class="icon-btn" data-close aria-label="关闭">×</button>
+    </div>
+    <div class="modal-body">
+      <p class="muted" id="rematchTarget"></p>
+      <label class="field">
+        <span>TMDB ID</span>
+        <input id="rematchTmdbId" class="input" inputmode="numeric" placeholder="例如 603">
+      </label>
+      <label class="field">
+        <span>作品类型</span>
+        <select id="rematchType" class="select">
+          <option value="movie">电影 (movie)</option>
+          <option value="tv">剧集 (tv)</option>
+        </select>
+      </label>
+      <p class="hint">在 themoviedb.org 作品页地址里可以找到 ID（/movie/603 或 /tv/1399）。确认后会强制覆盖旧元数据并按新作品重新生成。</p>
+    </div>
+    <div class="modal-foot">
+      <button class="btn ghost" data-close>取消</button>
+      <button class="btn primary" id="btnRematchSubmit">开始重新匹配</button>
+    </div>
+  </div>
+</div>
+
+<!-- 清除确认 -->
+<div class="modal hidden" id="modalClear">
+  <div class="modal-card small">
+    <div class="modal-head">
+      <h3>清除刮削文件</h3>
+      <button class="icon-btn" data-close aria-label="关闭">×</button>
+    </div>
+    <div class="modal-body">
+      <p class="muted" id="clearTarget"></p>
+      <p>将删除该作品范围内的刮削元数据文件（NFO、海报、背景、Logo、季/集缩略图等），<strong>保留 .strm 与字幕文件</strong>，并把作品标记为「手动完成」不再自动刮削。</p>
+    </div>
+    <div class="modal-foot">
+      <button class="btn ghost" data-close>取消</button>
+      <button class="btn danger" id="btnClearSubmit">确认清除</button>
+    </div>
+  </div>
+</div>
+
+<!-- 设置 -->
+<div class="modal hidden" id="modalSettings">
+  <div class="modal-card">
+    <div class="modal-head">
+      <h3>设置</h3>
+      <button class="icon-btn" data-close aria-label="关闭">×</button>
+    </div>
+    <div class="modal-body settings-body" id="settingsForm">
+      <h4 class="section-title">TMDB</h4>
+      <div class="form-grid">
+        <label class="field span2">
+          <span>TMDB API Key <em class="lock-badge hidden">环境变量固定</em></span>
+          <input class="input" type="password" data-key="tmdb_api_key" placeholder="v3 API Key 或 v4 Read Access Token" autocomplete="off">
+          <small class="hint">保留圆点表示不修改；清空后保存即清除。支持在设置 → API 里申请的 v3 Key，也支持 v4 Bearer Token。</small>
+        </label>
+        <label class="field">
+          <span>语言 <em class="lock-badge hidden">环境变量固定</em></span>
+          <input class="input" data-key="tmdb_language" placeholder="zh-CN">
+        </label>
+        <label class="field">
+          <span>请求间隔 (ms) <em class="lock-badge hidden">环境变量固定</em></span>
+          <input class="input" type="number" min="100" max="10000" data-key="request_interval_ms" data-type="int">
+        </label>
+        <label class="field">
+          <span>API 地址 <em class="lock-badge hidden">环境变量固定</em></span>
+          <input class="input" data-key="tmdb_api_base" placeholder="https://api.themoviedb.org/3">
+          <small class="hint">可填官方地址或反代域名（只填域名会自动补 /3）。</small>
+        </label>
+        <label class="field">
+          <span>图片地址 <em class="lock-badge hidden">环境变量固定</em></span>
+          <input class="input" data-key="tmdb_image_base" placeholder="https://image.tmdb.org/t/p">
+          <small class="hint">反代只填域名会自动补 /t/p。</small>
+        </label>
+        <label class="field span2">
+          <span>HTTP 代理 <em class="lock-badge hidden">环境变量固定</em></span>
+          <input class="input" data-key="tmdb_proxy" placeholder="http://user:pass@host:port（可选）">
+        </label>
+      </div>
+
+      <h4 class="section-title">刮削行为</h4>
+      <div class="form-grid">
+        <label class="field">
+          <span>写入模式 <em class="lock-badge hidden">环境变量固定</em></span>
+          <select class="select" data-key="write_mode">
+            <option value="missing_only">仅补缺失（不覆盖已有文件）</option>
+            <option value="overwrite">覆盖已有文件</option>
+          </select>
+          <small class="hint">自动增量任务始终只补缺；手动「重新刮削」会覆盖。</small>
+        </label>
+        <label class="field">
+          <span>轮询间隔 (秒) <em class="lock-badge hidden">环境变量固定</em></span>
+          <input class="input" type="number" min="5" max="86400" data-key="poll_interval_sec" data-type="int">
+          <small class="hint">文件监听之外的兜底全量对账周期（网络挂载收不到事件时依赖它）。</small>
+        </label>
+        <label class="field">
+          <span>监听防抖 (ms) <em class="lock-badge hidden">环境变量固定</em></span>
+          <input class="input" type="number" min="100" max="60000" data-key="debounce_ms" data-type="int">
+        </label>
+        <div class="checks span2">
+          <label class="check"><input type="checkbox" data-key="watch"><span>启用目录监听 <em class="lock-badge hidden">环境变量固定</em></span></label>
+          <label class="check"><input type="checkbox" data-key="fanart"><span>下载背景图 fanart.jpg <em class="lock-badge hidden">环境变量固定</em></span></label>
+          <label class="check"><input type="checkbox" data-key="actors"><span>写入演员 <em class="lock-badge hidden">环境变量固定</em></span></label>
+          <label class="check"><input type="checkbox" data-key="clearlogo"><span>下载透明 Logo clearlogo.png <em class="lock-badge hidden">环境变量固定</em></span></label>
+          <label class="check"><input type="checkbox" data-key="episode_info"><span>写入季/集 NFO 与缩略图 <em class="lock-badge hidden">环境变量固定</em></span></label>
+          <label class="check"><input type="checkbox" data-key="dry_run"><span>演练模式 DRY-RUN（只记日志不写文件、不删文件） <em class="lock-badge hidden">环境变量固定</em></span></label>
+        </div>
+        <label class="field span2">
+          <span>排除目录 <em class="lock-badge hidden">环境变量固定</em></span>
+          <textarea class="input textarea" data-key="exclude_dirs" rows="3" placeholder="每行一个，相对媒体根目录，例如 #recycle"></textarea>
+          <small class="hint">这些目录（及子目录）不扫描、不刮削，也不参与删除清理。</small>
+        </label>
+      </div>
+    </div>
+    <div class="modal-foot">
+      <span class="hint" id="settingsHint"></span>
+      <button class="btn ghost" data-close>取消</button>
+      <button class="btn primary" id="btnSettingsSave">保存设置</button>
+    </div>
+  </div>
+</div>
+
+<div id="toast" class="toast hidden"></div>
+<script src="/assets/app.js"></script>
+</body>
+</html>

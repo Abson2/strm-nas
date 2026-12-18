@@ -1,0 +1,85 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+
+      - name: Vet and test
+        run: |
+          go vet ./...
+          go test ./...
+
+      - name: Build release binaries
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME#v}"
+          mkdir -p dist
+          targets=(
+            "linux amd64 "
+            "linux arm64 "
+            "linux arm 7"
+            "darwin amd64 "
+            "darwin arm64 "
+          )
+          for t in "${targets[@]}"; do
+            read -r goos goarch goarm <<< "$t"
+            arch_label="$goarch"
+            if [ -n "${goarm:-}" ]; then arch_label="${goarch}v${goarm}"; fi
+            name="strm-nas_${VERSION}_${goos}_${arch_label}"
+            echo "building ${name}"
+            CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" ${goarm:+GOARM=$goarm} \
+              go build -trimpath -ldflags "-s -w -X main.version=${VERSION}" -o "dist/${name}" ./cmd/strm-nas
+            tar -C dist -czf "dist/${name}.tar.gz" "${name}"
+            rm -f "dist/${name}"
+          done
+          (cd dist && sha256sum ./*.tar.gz > checksums.txt)
+          ls -lh dist
+
+      - name: Extract release notes from CHANGELOG
+        id: notes
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME#v}"
+          python3 scripts/release_notes.py "$VERSION" > release-notes.md
+          if [ -s release-notes.md ]; then
+            echo "file=release-notes.md" >> "$GITHUB_OUTPUT"
+            echo "使用 CHANGELOG.md 中 ${VERSION} 的说明"
+          else
+            echo "file=" >> "$GITHUB_OUTPUT"
+            echo "CHANGELOG.md 中未找到 ${VERSION}，将由 GitHub 自动生成说明"
+          fi
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          TITLE="STRM-nas ${TAG#v}"
+          if [ -n "${{ steps.notes.outputs.file }}" ]; then
+            gh release create "$TAG" dist/*.tar.gz dist/checksums.txt \
+              --title "$TITLE" --notes-file release-notes.md --verify-tag
+          else
+            gh release create "$TAG" dist/*.tar.gz dist/checksums.txt \
+              --title "$TITLE" --generate-notes --verify-tag
+          fi

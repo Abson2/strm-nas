@@ -1,0 +1,34 @@
+# STRM-nas 部署文件（Docker Compose v2）
+#
+# 用法：
+#   cp .env.example .env    # 修改 DOCKERHUB_USER / STRM_MEDIA_PATH / PUID / PGID / TMDB_API_KEY
+#   docker compose up -d
+#
+# 变量说明与各 NAS 示例见 README.md 的「Docker Compose 部署」章节。
+# 本地自行构建镜像时，改用 build 方式：
+#   docker compose up -d --build
+
+services:
+  strm-nas:
+    image: ${DOCKERHUB_USER:-yourdockerhub}/strm-nas:${TAG:-latest}
+    # build: .
+    container_name: strm-nas
+    restart: unless-stopped
+    stop_grace_period: 20s
+    ports:
+      - "${STRM_NAS_PORT:-8666}:8666"
+    environment:
+      STRM_ROOT: /media
+      DATA_DIR: /app/data
+      PORT: "8666"
+      TZ: ${TZ:-Asia/Shanghai}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      # TMDB Key 可选：留空则启动后在 Web 面板「设置」里填写；填写后该字段在面板中只读
+      TMDB_API_KEY: ${TMDB_API_KEY:-}
+      TMDB_LANGUAGE: ${TMDB_LANGUAGE:-zh-CN}
+    user: "${PUID:-1000}:${PGID:-1000}"
+    volumes:
+      # 影视库：程序会在 .strm 旁边写 NFO 与图片，需要对挂载目录有写权限
+      - "${STRM_MEDIA_PATH:-./media}:/media"
+      # 持久化数据：state.json（生成清单/匹配缓存）与 settings.json（面板设置）
+      - "${STRM_DATA_PATH:-./data}:/app/data"

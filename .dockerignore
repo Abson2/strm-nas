@@ -1,0 +1,16 @@
+.git
+.github
+.gitignore
+.dockerignore
+bin
+dist
+data
+*.md
+LICENSE
+Makefile
+docker-compose*.yml
+.DS_Store
+.env
+.env.*
+scripts
+CHANGELOG.md
