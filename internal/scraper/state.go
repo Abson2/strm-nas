@@ -45,6 +45,8 @@ type WorkState struct {
 	Title        string             `json:"title,omitempty"`
 	Year         *int               `json:"year,omitempty"`
 	TMDBID       string             `json:"tmdb_id,omitempty"`
+	Overview     string             `json:"overview,omitempty"`
+	Rating       float64            `json:"rating,omitempty"`
 	Status       string             `json:"status,omitempty"`
 	Doubt        bool               `json:"doubt,omitempty"`
 	Pending      *PendingState      `json:"pending,omitempty"`
@@ -63,6 +65,9 @@ type WorkState struct {
 	NoLogo       bool               `json:"no_logo,omitempty"`
 	NoActors     bool               `json:"no_actors,omitempty"`
 	ManualDone   bool               `json:"manual_done,omitempty"`
+	Finished     bool               `json:"finished,omitempty"` // 手动设为完结：不再自动刮削
+	Ended        bool               `json:"ended,omitempty"`    // TMDB 播出状态为 Ended
+	AddedAt      string             `json:"added_at,omitempty"` // 首次发现时间（排序用）
 	LastError    string             `json:"last_error,omitempty"`
 	LastScrapeAt string             `json:"last_scrape_at,omitempty"`
 	NextRetryAt  string             `json:"next_retry_at,omitempty"`
@@ -187,9 +192,18 @@ func (m *Manager) refreshWorkStateLocked(w Work, ws *WorkState) {
 		if meta.TMDBID != "" {
 			ws.TMDBID = meta.TMDBID
 		}
+		if meta.Overview != "" {
+			ws.Overview = meta.Overview
+		}
+		if meta.Rating > 0 {
+			ws.Rating = meta.Rating
+		}
 	}
 	ws.Title = title
 	ws.Year = year
+	if ws.AddedAt == "" {
+		ws.AddedAt = time.Now().Format(time.RFC3339)
+	}
 
 	if mediaType == MediaTypeTV && w.FlatFile == "" {
 		ws.EPLocal, ws.EpScraped = CountTVProgress(w)
@@ -229,27 +243,32 @@ type Stats struct {
 
 // ItemView 面板展示的作品条目。
 type ItemView struct {
-	Key          string `json:"key"`
-	Folder       string `json:"folder"`
-	Title        string `json:"title"`
-	Year         *int   `json:"year,omitempty"`
-	MediaType    string `json:"media_type"`
-	Status       string `json:"status"`
-	TMDBID       string `json:"tmdb_id,omitempty"`
-	Pending      string `json:"pending,omitempty"`
-	EPLocal      int    `json:"ep_local,omitempty"`
-	EpTMDB       int    `json:"ep_tmdb,omitempty"`
-	EpScraped    int    `json:"ep_scraped,omitempty"`
-	FileCount    int    `json:"file_count"`
-	HasNFO       bool   `json:"has_nfo"`
-	HasPoster    bool   `json:"has_poster"`
-	HasFanart    bool   `json:"has_fanart"`
-	HasLogo      bool   `json:"has_logo"`
-	PosterURL    string `json:"poster_url,omitempty"`
-	ManualDone   bool   `json:"manual_done"`
-	LastError    string `json:"last_error,omitempty"`
-	LastScrapeAt string `json:"last_scrape_at,omitempty"`
-	RetryCount   int    `json:"retry_count,omitempty"`
+	Key          string  `json:"key"`
+	Folder       string  `json:"folder"`
+	Title        string  `json:"title"`
+	Year         *int    `json:"year,omitempty"`
+	MediaType    string  `json:"media_type"`
+	Status       string  `json:"status"`
+	TVState      string  `json:"tv_state,omitempty"` // 剧集：updating=追更中 / ended=完结
+	Finished     bool    `json:"finished"`
+	AddedAt      string  `json:"added_at,omitempty"`
+	TMDBID       string  `json:"tmdb_id,omitempty"`
+	Overview     string  `json:"overview,omitempty"`
+	Rating       float64 `json:"rating,omitempty"`
+	Pending      string  `json:"pending,omitempty"`
+	EPLocal      int     `json:"ep_local,omitempty"`
+	EpTMDB       int     `json:"ep_tmdb,omitempty"`
+	EpScraped    int     `json:"ep_scraped,omitempty"`
+	FileCount    int     `json:"file_count"`
+	HasNFO       bool    `json:"has_nfo"`
+	HasPoster    bool    `json:"has_poster"`
+	HasFanart    bool    `json:"has_fanart"`
+	HasLogo      bool    `json:"has_logo"`
+	PosterURL    string  `json:"poster_url,omitempty"`
+	ManualDone   bool    `json:"manual_done"`
+	LastError    string  `json:"last_error,omitempty"`
+	LastScrapeAt string  `json:"last_scrape_at,omitempty"`
+	RetryCount   int     `json:"retry_count,omitempty"`
 }
 
 // ItemQuery 列表查询。
@@ -257,6 +276,8 @@ type ItemQuery struct {
 	Keyword   string
 	Status    string
 	MediaType string
+	TVState   string
+	Dir       string
 	Sort      string
 	Offset    int
 	Limit     int
@@ -288,7 +309,12 @@ func buildItemView(ws *WorkState) ItemView {
 		Year:         ws.Year,
 		MediaType:    ws.MediaType,
 		Status:       ws.Status,
+		TVState:      tvStateOf(ws),
+		Finished:     ws.Finished,
+		AddedAt:      ws.AddedAt,
 		TMDBID:       ws.TMDBID,
+		Overview:     ws.Overview,
+		Rating:       ws.Rating,
 		Pending:      pending,
 		EPLocal:      ws.EPLocal,
 		EpTMDB:       ws.EpTMDB,
@@ -307,6 +333,17 @@ func buildItemView(ws *WorkState) ItemView {
 		v.PosterURL = "/api/poster?path=" + url.QueryEscape(ws.PosterRel)
 	}
 	return v
+}
+
+// tvStateOf 计算剧集播出状态：手动完结或 TMDB 已完结 → ended，其余剧集 → updating；电影返回空。
+func tvStateOf(ws *WorkState) string {
+	if ws == nil || ws.MediaType != MediaTypeTV {
+		return ""
+	}
+	if ws.Finished || ws.Ended {
+		return "ended"
+	}
+	return "updating"
 }
 
 // Stats 返回全部作品的状态统计（不排序、不分页）。
@@ -357,10 +394,16 @@ func (m *Manager) ListItems(q ItemQuery) ItemResult {
 		case StatusManual:
 			stats.Manual++
 		}
-		if q.Status != "" && q.Status != "all" && ws.Status != q.Status {
+		if q.Status != "" && q.Status != "all" && !statusInGroup(ws.Status, q.Status) {
 			continue
 		}
 		if q.MediaType != "" && q.MediaType != "all" && ws.MediaType != q.MediaType {
+			continue
+		}
+		if tv := strings.ToLower(strings.TrimSpace(q.TVState)); tv != "" && tv != "all" && tvStateOf(ws) != tv {
+			continue
+		}
+		if d := normalizeDirFilter(q.Dir); d != "" && !keyInDir(ws.Key, d) {
 			continue
 		}
 		if kw := strings.ToLower(strings.TrimSpace(q.Keyword)); kw != "" {
@@ -387,6 +430,27 @@ func (m *Manager) ListItems(q ItemQuery) ItemResult {
 			}
 			return strings.ToLower(views[i].Title) < strings.ToLower(views[j].Title)
 		})
+	case "year_asc":
+		sort.SliceStable(views, func(i, j int) bool {
+			yi, yj := 0, 0
+			if views[i].Year != nil {
+				yi = *views[i].Year
+			}
+			if views[j].Year != nil {
+				yj = *views[j].Year
+			}
+			if yi != yj {
+				return yi < yj
+			}
+			return strings.ToLower(views[i].Title) < strings.ToLower(views[j].Title)
+		})
+	case "added_asc":
+		sort.SliceStable(views, func(i, j int) bool {
+			if views[i].AddedAt != views[j].AddedAt {
+				return views[i].AddedAt < views[j].AddedAt
+			}
+			return strings.ToLower(views[i].Title) < strings.ToLower(views[j].Title)
+		})
 	case "last_scrape_desc":
 		sort.SliceStable(views, func(i, j int) bool {
 			return views[i].LastScrapeAt > views[j].LastScrapeAt
@@ -400,8 +464,15 @@ func (m *Manager) ListItems(q ItemQuery) ItemResult {
 			}
 			return strings.ToLower(views[i].Title) < strings.ToLower(views[j].Title)
 		})
-	default: // title_asc
+	case "title_asc":
 		sort.SliceStable(views, func(i, j int) bool {
+			return strings.ToLower(views[i].Title) < strings.ToLower(views[j].Title)
+		})
+	default: // added_desc：添加时间（首次发现）新→旧
+		sort.SliceStable(views, func(i, j int) bool {
+			if views[i].AddedAt != views[j].AddedAt {
+				return views[i].AddedAt > views[j].AddedAt
+			}
 			return strings.ToLower(views[i].Title) < strings.ToLower(views[j].Title)
 		})
 	}
@@ -432,4 +503,30 @@ func (m *Manager) ListItems(q ItemQuery) ItemResult {
 		HasMore: q.Offset+len(items) < total,
 		Stats:   stats,
 	}
+}
+
+// statusInGroup 判断作品状态是否属于面板筛选分组：
+// scraped=已刮削（含追更/集数异常/手动完成），doubt=匹配存疑，missing=缺失/待刮削；其它值按原始状态精确匹配。
+func statusInGroup(status, filter string) bool {
+	switch filter {
+	case "scraped":
+		return status == StatusOK || status == StatusUpdating || status == StatusIncomplete || status == StatusManual
+	case "doubt":
+		return status == StatusDoubt
+	case "missing":
+		return status == StatusMiss
+	default:
+		return status == filter
+	}
+}
+
+func normalizeDirFilter(dir string) string {
+	dir = strings.ReplaceAll(strings.TrimSpace(dir), "\\", "/")
+	return strings.Trim(dir, "/")
+}
+
+// keyInDir 判断作品（相对路径 key）是否位于指定目录下。
+func keyInDir(key, dir string) bool {
+	key = strings.TrimPrefix(filepath.ToSlash(key), "/")
+	return key == dir || strings.HasPrefix(key, dir+"/")
 }

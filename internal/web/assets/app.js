@@ -5,36 +5,51 @@
 
   var state = {
     keyword: "",
-    status: "",
-    mediaType: "",
-    sort: "title_asc",
-    offset: 0,
+    status: "all",
+    mediaType: "all",
+    tvUpdating: false,
+    dir: "all",
+    sort: "added_desc",
     limit: 60,
     loaded: [],
     total: 0,
     hasMore: false,
-    busy: false
+    stats: { total: 0 },
+    loading: false,
+    loadingMore: false,
+    reqId: 0,
+    dryRun: false,
+    progress: {},
+    dirs: [],
+    wasBusy: false
   };
 
-  var STATUS_LABEL = {
-    ok: "已完成",
-    miss: "待刮削",
-    doubt: "存疑",
-    updating: "追更中",
-    incomplete: "集数异常",
-    manual: "手动完成"
+  var detail = {
+    key: "",
+    item: null,
+    data: null,
+    loading: false,
+    error: "",
+    actorsOpen: false,
+    season: null,
+    reqId: 0
   };
 
-  var STATUS_HINT = {
-    ok: "元数据已齐全",
-    miss: "还没有完成刮削",
-    doubt: "自动匹配结果存疑，建议人工核对或重新匹配",
-    updating: "本地集数落后于 TMDB，继续追加新集会自动补刮",
-    incomplete: "本地集数多于 TMDB 或季信息不一致，请检查文件命名",
-    manual: "已手动标记完成，不再自动刮削"
+  var rematch = {
+    key: "",
+    item: null,
+    results: [],
+    selected: null,
+    searching: false,
+    applying: false,
+    reqId: 0
   };
 
+  var confirmResolve = null;
+  var lastStatusSig = "";
   var lastPill = "";
+  var reloadTimer = null;
+  var toastTimer = null;
 
   function esc(v) {
     if (v === null || v === undefined) return "";
@@ -44,6 +59,18 @@
       .replace(/>/g, "&gt;")
       .replace(/"/g, "&quot;")
       .replace(/'/g, "&#39;");
+  }
+
+  function pad2(n) {
+    n = Number(n) || 0;
+    return n < 10 ? "0" + n : String(n);
+  }
+
+  function fmtTime(s) {
+    if (!s) return "—";
+    var d = new Date(s);
+    if (isNaN(d.getTime())) return String(s);
+    return d.getFullYear() + "-" + pad2(d.getMonth() + 1) + "-" + pad2(d.getDate()) + " " + pad2(d.getHours()) + ":" + pad2(d.getMinutes());
   }
 
   function api(method, url, body) {
@@ -63,7 +90,6 @@
     });
   }
 
-  var toastTimer = null;
   function toast(msg, kind) {
     var el = $("toast");
     el.textContent = msg;
@@ -74,20 +100,71 @@
     }, 3600);
   }
 
-  /* ---------------- 状态轮询 ---------------- */
+  /* ---------------- 状态与文案 ---------------- */
+
+  function statusInfo(it) {
+    if (!it) return { key: "miss", cls: "miss", label: "待刮削", hint: "" };
+    if (it.manual_done) {
+      return { key: "manual", cls: "manual", label: "已完成", hint: "已手动标记完成，不再自动刮削；需要时可用「重新刮削」恢复" };
+    }
+    if (it.status === "doubt") {
+      return { key: "doubt", cls: "doubt", label: "匹配存疑", hint: "自动匹配结果需要确认；正确可点「确认当前匹配」，不正确可点「重新匹配」" };
+    }
+    if (it.status === "miss") {
+      return { key: "miss", cls: "miss", label: "待刮削", hint: "待刮削：根目录缺 nfo/海报，或未收录作品可「标记完成」" };
+    }
+    var hint = "根目录 nfo / 海报已齐备";
+    if (it.media_type === "tv" && it.tv_state === "updating") hint = "已刮削 · 追更中";
+    if (it.status === "incomplete") hint = "已刮削，但本地集数多于 TMDB 或季信息不一致，请检查命名";
+    return { key: "ok", cls: "ok", label: "已刮削", hint: hint };
+  }
+
+  function tvProgress(it) {
+    if (it.media_type !== "tv") {
+      return it.file_count > 1 ? it.file_count + " 个文件" : "";
+    }
+    if (it.tv_state === "ended") return "完结";
+    var local = Number(it.ep_local || 0);
+    var tmdb = Number(it.ep_tmdb || 0);
+    if (local > 0 && tmdb > 0) return local + "/" + tmdb + " 集";
+    if (local > 0) return local + " 集 · 更新中";
+    if (it.status === "miss") return "";
+    return "更新中";
+  }
+
+  function metaLine(it) {
+    var parts = [it.media_type === "tv" ? "剧集" : "电影"];
+    if (it.year) parts.push(it.year);
+    var extra = tvProgress(it);
+    if (extra) parts.push(extra);
+    return parts.join(" · ");
+  }
+
+  function findItem(key) {
+    for (var i = 0; i < state.loaded.length; i++) {
+      if (state.loaded[i].key === key) return state.loaded[i];
+    }
+    return null;
+  }
+
+  function hasFilters() {
+    return !!(state.keyword || state.status !== "all" || state.mediaType !== "all" || state.tvUpdating || state.dir !== "all");
+  }
+
+  /* ---------------- 顶栏状态与进度 ---------------- */
+
+  function isBusy(p) {
+    return !!(p.scanning || p.scraping || (p.queue_len || 0) > 0);
+  }
 
   function renderPill(p) {
-    var busy = p.scanning || p.scraping || (p.queue_len || 0) > 0;
+    var busy = isBusy(p);
     var pillEl = $("statusPill");
     var text, cls;
     if (busy) {
-      if (p.scanning) {
-        text = "扫描中";
-      } else if (p.current) {
-        text = "刮削中 · " + p.current;
-      } else {
-        text = "处理中（队列 " + (p.queue_len || 0) + "）";
-      }
+      if (p.scanning) text = "扫描中";
+      else if (p.current) text = "刮削中 · " + p.current;
+      else text = "处理中（队列 " + (p.queue_len || 0) + "）";
       cls = "pill busy";
     } else if (p.last_scan_error) {
       text = "空闲 · 上次扫描异常";
@@ -107,44 +184,19 @@
 
   function renderProgress(p) {
     var bar = $("progressBar");
-    var busy = p.scanning || p.scraping || (p.queue_len || 0) > 0;
-    if (!busy) {
+    if (!isBusy(p)) {
       bar.classList.add("hidden");
       return;
     }
-    var parts = [];
-    if (p.scanning) parts.push("正在扫描媒体目录…");
-    if (p.current) parts.push("刮削：" + p.current);
-    if ((p.queue_len || 0) > 0) parts.push("队列剩余 " + p.queue_len);
-    if (p.last_message) parts.push(p.last_message);
-    $("progressText").textContent = parts.join(" · ");
+    var text, side = [];
+    if (p.scanning) text = "正在扫描媒体目录…";
+    else if (p.current) text = "刮削进行中… " + p.current;
+    else text = p.last_message || "刮削进行中…";
+    if ((p.queue_len || 0) > 0) side.push("队列 " + p.queue_len);
+    $("progressText").textContent = text;
+    $("progressSide").textContent = side.join(" · ");
     bar.classList.remove("hidden");
   }
-
-  function renderStats(stats) {
-    var cards = [
-      { key: "", label: "全部", value: stats.total, cls: "all" },
-      { key: "ok", label: "已完成", value: stats.ok, cls: "ok" },
-      { key: "miss", label: "待刮削", value: stats.miss, cls: "miss" },
-      { key: "doubt", label: "存疑", value: stats.doubt, cls: "doubt" },
-      { key: "updating", label: "追更中", value: stats.updating, cls: "updating" },
-      { key: "incomplete", label: "集数异常", value: stats.incomplete, cls: "incomplete" },
-      { key: "manual", label: "手动完成", value: stats.manual, cls: "manual" }
-    ];
-    var html = "";
-    for (var i = 0; i < cards.length; i++) {
-      var c = cards[i];
-      var active = state.status === c.key ? " active" : "";
-      html += '<button class="stat ' + c.cls + active + '" data-status="' + esc(c.key) + '" title="' +
-        esc(STATUS_HINT[c.key] || "查看全部作品") + '">' +
-        '<span class="num">' + esc(c.value || 0) + "</span>" +
-        '<span class="lbl">' + esc(c.label) + "</span></button>";
-    }
-    $("stats").innerHTML = html;
-  }
-
-  var lastStatusSig = "";
-  var reloadTimer = null;
 
   function pollStatus() {
     api("GET", "/api/status").then(function (d) {
@@ -158,11 +210,15 @@
       } else {
         $("appVersion").textContent = ver;
       }
-      renderPill(d.progress || {});
-      renderProgress(d.progress || {});
-      renderStats(d.stats || {});
-
       var p = d.progress || {};
+      state.progress = p;
+      renderPill(p);
+      renderProgress(p);
+
+      var busy = isBusy(p);
+      var wasBusy = state.wasBusy;
+      state.wasBusy = busy;
+
       var sig = JSON.stringify([
         d.stats,
         p.scanning, p.scraping, p.queue_len,
@@ -174,9 +230,10 @@
         lastStatusSig = sig;
         if (!first) {
           clearTimeout(reloadTimer);
-          reloadTimer = setTimeout(function () { loadItems(false); }, 400);
+          reloadTimer = setTimeout(function () { refreshAfterChange(); }, 450);
         }
       }
+      if (wasBusy && !busy) refreshAfterChange();
       if ($("logsBox").open) loadLogs();
     }).catch(function (err) {
       var pillEl = $("statusPill");
@@ -186,121 +243,626 @@
     });
   }
 
-  /* ---------------- 列表 ---------------- */
-
-  function statusBadge(status) {
-    var label = STATUS_LABEL[status] || status || "未知";
-    return '<span class="badge ' + esc(status) + '">' + esc(label) + "</span>";
-  }
-
-  function typeTag(mt) {
-    if (mt === "tv") return '<span class="type-tag tv">剧集</span>';
-    if (mt === "movie") return '<span class="type-tag movie">电影</span>';
-    return "";
-  }
-
-  function detailLine(it) {
-    if (it.media_type === "tv") {
-      var parts = [];
-      if (it.ep_local) parts.push("本地 " + it.ep_local + " 集");
-      if (it.ep_tmdb) parts.push("TMDB " + it.ep_tmdb + " 集");
-      if (it.ep_scraped) parts.push("已刮 " + it.ep_scraped + " 集");
-      if (parts.length) return parts.join(" · ");
+  function refreshAfterChange() {
+    if (state.loading) return;
+    loadItems(false);
+    if (detail.key && !$("modalDetail").classList.contains("hidden")) {
+      loadDetail(detail.key, true);
     }
-    return "";
   }
+
+  /* ---------------- 海报墙 ---------------- */
 
   function cardHTML(it) {
     var title = it.title || "未命名";
-    var img = it.poster_url
+    var info = statusInfo(it);
+    var scraping = state.progress && state.progress.current === it.key && state.progress.scraping;
+    var poster = it.poster_url
       ? '<img src="' + esc(it.poster_url) + '" alt="" loading="lazy" onerror="this.remove()">'
-      : "";
-    var meta = [];
-    if (it.year) meta.push('<span class="year">(' + esc(it.year) + ")</span>");
-    if (it.tmdb_id) meta.push("<span>TMDB " + esc(it.tmdb_id) + "</span>");
-    if (it.file_count > 1) meta.push("<span>" + it.file_count + " 个 .strm</span>");
-
-    var detail = detailLine(it);
-    var err = it.last_error
-      ? '<div class="error-line" title="' + esc(it.last_error) + '">' + esc(truncate(it.last_error, 120)) + "</div>"
-      : "";
-
-    var manualBtn = it.manual_done
-      ? '<button class="mini" data-act="manual" data-done="0">恢复自动</button>'
-      : '<button class="mini" data-act="manual" data-done="1">标为完成</button>';
-
-    var rematchLabel = (it.status === "doubt" || it.status === "incomplete" || it.status === "miss")
-      ? "手动匹配" : "重新匹配";
-
-    return '<article class="card" data-key="' + esc(it.key) + '">' +
-      '<div class="poster' + (it.poster_url ? "" : " noimg") + '" data-letter="' + esc(title.charAt(0)) + '">' + img +
-      statusBadge(it.status) + typeTag(it.media_type) + "</div>" +
-      '<div class="card-body">' +
-      '<h3 class="title" title="' + esc(title) + '">' + esc(title) + "</h3>" +
-      '<div class="meta">' + meta.join("") + "</div>" +
-      (detail ? '<div class="meta detail">' + esc(detail) + "</div>" : "") +
-      '<div class="folder" title="' + esc(it.folder) + '">' + esc(it.folder) + "</div>" +
-      err +
-      '<div class="actions">' +
-      '<button class="mini primary" data-act="rescrape">重新刮削</button>' +
-      '<button class="mini" data-act="rematch">' + rematchLabel + "</button>" +
-      manualBtn +
-      '<button class="mini danger" data-act="clear">清除</button>' +
-      "</div></div></article>";
+      : '<span class="card-placeholder">' + esc(title.charAt(0)) + '</span>';
+    return '<button type="button" class="card" data-key="' + esc(it.key) + '" aria-label="查看《' + esc(title) + '》详情" aria-description="' + esc(info.label) + '">' +
+      '<span class="card-poster">' + poster +
+      '<span class="card-mark ' + info.cls + '" title="' + esc(info.hint) + '">' + esc(info.label) + '</span>' +
+      (it.media_type === "tv" && it.tv_state === "updating" ? '<span class="card-updating">追更</span>' : '') +
+      (scraping ? '<span class="card-scraping"><span class="spinner"></span>刮削中</span>' : '') +
+      '</span>' +
+      '<span class="card-body">' +
+      '<span class="card-title" title="' + esc(title) + '">' + esc(title) + '</span>' +
+      '<span class="card-meta">' + esc(metaLine(it)) + '</span>' +
+      '</span></button>';
   }
 
-  function truncate(s, n) {
-    s = String(s || "");
-    return s.length > n ? s.slice(0, n) + "…" : s;
+  function renderCount() {
+    $("wallCount").textContent = state.total > 0 ? state.total + " 部" : "";
   }
 
-  function renderItems(append) {
+  function renderFoot() {
+    var el = $("wallFoot");
+    if (state.loadingMore) {
+      el.textContent = "正在加载更多…";
+    } else if (state.hasMore) {
+      el.textContent = "继续下滑加载更多（" + state.loaded.length + " / " + state.total + "）";
+    } else if (state.total > 0) {
+      el.textContent = "已加载全部 " + state.total + " 项";
+    } else {
+      el.textContent = "";
+    }
+  }
+
+  function renderItems() {
     var grid = $("grid");
-    if (!append) grid.innerHTML = "";
+    var empty = $("empty");
+    var totalAll = state.stats && typeof state.stats.total === "number" ? state.stats.total : 0;
     if (!state.loaded.length) {
-      $("empty").classList.remove("hidden");
-      $("btnMore").classList.add("hidden");
-      if (state.keyword || state.status || state.mediaType) {
-        $("emptyText").textContent = "没有符合筛选条件的作品。";
+      grid.innerHTML = "";
+      grid.classList.add("hidden");
+      empty.classList.remove("hidden");
+      if (totalAll === 0 && !hasFilters()) {
+        $("emptyTitle").textContent = "这个库还没有刮削结果";
+        $("emptyDesc").textContent = "把整理好的 .strm 影视目录放进媒体根目录，程序会自动扫描并写入 nfo / 海报。";
+        $("btnScanEmpty").classList.remove("hidden");
       } else {
-        $("emptyText").textContent = "还没有作品。把整理好的 .strm 影视目录放进媒体根目录，程序会自动发现并刮削。";
+        $("emptyTitle").textContent = "没有符合筛选的条目";
+        $("emptyDesc").textContent = "试试切换筛选或清空搜索。";
+        $("btnScanEmpty").classList.add("hidden");
       }
       return;
     }
-    $("empty").classList.add("hidden");
+    empty.classList.add("hidden");
+    grid.classList.remove("hidden");
     var html = "";
     for (var i = 0; i < state.loaded.length; i++) html += cardHTML(state.loaded[i]);
     grid.innerHTML = html;
-    $("btnMore").classList.toggle("hidden", !state.hasMore);
-    $("btnMore").textContent = "加载更多（已显示 " + state.loaded.length + " / " + state.total + "）";
+  }
+
+  function buildQuery(offset) {
+    var q = new URLSearchParams();
+    if (state.keyword) q.set("q", state.keyword);
+    if (state.status && state.status !== "all") q.set("status", state.status);
+    if (state.mediaType && state.mediaType !== "all") q.set("media_type", state.mediaType);
+    if (state.tvUpdating) q.set("tv_state", "updating");
+    if (state.dir && state.dir !== "all") q.set("dir", state.dir);
+    q.set("sort", state.sort || "added_desc");
+    q.set("limit", String(state.limit));
+    q.set("offset", String(offset || 0));
+    return q.toString();
   }
 
   function loadItems(append) {
-    if (state.busy) return Promise.resolve();
-    state.busy = true;
-    var q = new URLSearchParams();
-    if (state.keyword) q.set("q", state.keyword);
-    if (state.status) q.set("status", state.status);
-    if (state.mediaType) q.set("media_type", state.mediaType);
-    if (state.sort) q.set("sort", state.sort);
-    q.set("limit", String(state.limit));
-    q.set("offset", String(append ? state.loaded.length : 0));
-    return api("GET", "/api/items?" + q.toString()).then(function (d) {
+    if (append) {
+      if (!state.hasMore || state.loadingMore || state.loading) return Promise.resolve();
+      state.loadingMore = true;
+    } else {
+      state.loading = true;
+    }
+    var reqId = ++state.reqId;
+    var offset = append ? state.loaded.length : 0;
+    renderFoot();
+    return api("GET", "/api/items?" + buildQuery(offset)).then(function (d) {
+      if (reqId !== state.reqId) return;
       var items = d.items || [];
-      if (append) {
-        state.loaded = state.loaded.concat(items);
-      } else {
-        state.loaded = items;
-      }
-      state.total = d.total || 0;
+      state.loaded = append ? state.loaded.concat(items) : items;
+      state.total = Number(d.total || 0);
       state.hasMore = !!d.has_more;
-      renderItems(append);
-      if (d.stats) renderStats(d.stats);
+      if (d.stats) state.stats = d.stats;
+      state.loading = false;
+      state.loadingMore = false;
+      renderItems();
+      renderCount();
+      renderFoot();
     }).catch(function (err) {
-      toast("加载列表失败：" + err.message, "error");
-    }).then(function () {
-      state.busy = false;
+      if (reqId !== state.reqId) return;
+      state.loading = false;
+      state.loadingMore = false;
+      renderFoot();
+      toast("加载海报墙失败：" + err.message, "error");
     });
+  }
+
+  function resetAndLoad() {
+    state.loading = false;
+    state.loadingMore = false;
+    state.loaded = [];
+    state.total = 0;
+    state.hasMore = false;
+    renderItems();
+    renderCount();
+    loadItems(false);
+  }
+
+  var io = null;
+  function setupObserver() {
+    if (io || !("IntersectionObserver" in window)) return;
+    io = new IntersectionObserver(function (entries) {
+      for (var i = 0; i < entries.length; i++) {
+        if (entries[i].isIntersecting && state.hasMore && !state.loadingMore && !state.loading) {
+          loadItems(true);
+        }
+      }
+    }, { root: null, rootMargin: "320px 0px" });
+    io.observe($("sentinel"));
+  }
+
+  function loadDirs() {
+    return api("GET", "/api/dirs").then(function (d) {
+      state.dirs = d.dirs || [];
+      var sel = $("dirFilter");
+      var cur = state.dir || "all";
+      var html = '<option value="all">全部目录</option>';
+      var found = false;
+      for (var i = 0; i < state.dirs.length; i++) {
+        var name = state.dirs[i];
+        if (name === cur) found = true;
+        html += '<option value="' + esc(name) + '"' + (name === cur ? " selected" : "") + '>' + esc(name) + '</option>';
+      }
+      if (!found) cur = "all";
+      state.dir = cur;
+      sel.innerHTML = html;
+      sel.value = cur;
+    }).catch(function () { /* 忽略目录加载失败 */ });
+  }
+
+  /* ---------------- 详情 ---------------- */
+
+  function openDetail(key) {
+    detail.key = key;
+    detail.item = findItem(key);
+    detail.data = null;
+    detail.loading = true;
+    detail.error = "";
+    detail.actorsOpen = false;
+    detail.season = null;
+    $("detailTitle").textContent = detail.item ? detail.item.title : "作品详情";
+    $("modalDetail").classList.remove("hidden");
+    renderDetailNav();
+    renderDetail();
+    loadDetail(key, false);
+  }
+
+  function closeDetail() {
+    detail.reqId++;
+    detail.key = "";
+    detail.item = null;
+    detail.data = null;
+    detail.loading = false;
+    detail.error = "";
+    $("modalDetail").classList.add("hidden");
+  }
+
+  function loadDetail(key, silent) {
+    var reqId = ++detail.reqId;
+    detail.loading = true;
+    if (!silent) renderDetail();
+    api("GET", "/api/items/detail?key=" + encodeURIComponent(key)).then(function (d) {
+      if (reqId !== detail.reqId || detail.key !== key) return;
+      detail.loading = false;
+      detail.error = "";
+      detail.data = d;
+      if (d.title) $("detailTitle").textContent = d.title;
+      var seasons = d.seasons || [];
+      if (detail.season === null && seasons.length) {
+        detail.season = seasons[seasons.length - 1].season;
+      } else if (seasons.length) {
+        var ok = false;
+        for (var i = 0; i < seasons.length; i++) if (seasons[i].season === detail.season) ok = true;
+        if (!ok) detail.season = seasons[seasons.length - 1].season;
+      }
+      renderDetail();
+    }).catch(function (err) {
+      if (reqId !== detail.reqId || detail.key !== key) return;
+      detail.loading = false;
+      detail.error = err.message;
+      renderDetail();
+    });
+  }
+
+  function renderDetailNav() {
+    var many = state.loaded.length > 1;
+    $("btnPrevWork").classList.toggle("hidden", !many);
+    $("btnNextWork").classList.toggle("hidden", !many);
+  }
+
+  function actionBtn(act, label, cls, extra) {
+    return '<button type="button" class="btn ' + (cls || "") + '" data-act="' + act + '"' + (extra || "") + '>' + esc(label) + '</button>';
+  }
+
+  function renderDetail() {
+    var body = $("detailBody");
+    var it = detail.data;
+    var base = detail.item;
+    if (!it) {
+      if (detail.error) {
+        body.innerHTML = '<div class="detail-loading" style="flex-direction:column;gap:10px"><span>读取作品资料失败：' + esc(detail.error) + '</span><button type="button" class="btn" data-act="retry-detail">重试</button></div>';
+      } else {
+        body.innerHTML = '<div class="detail-loading"><span class="spinner"></span><span>读取作品资料…</span></div>';
+      }
+      return;
+    }
+    var title = it.title || "未命名";
+    var info = statusInfo(it);
+    var actKey = it.key || (base && base.key) || detail.key;
+    var mediaLabel = it.media_type === "tv" ? "剧集" : "电影";
+    var tvLabel = it.media_type === "tv" ? (it.tv_state === "ended" ? "完结" : "追更中") : "";
+    var poster = it.poster_url
+      ? '<img src="' + esc(it.poster_url) + '" alt="" onerror="this.remove()">'
+      : '<span class="card-placeholder">' + esc(title.charAt(0)) + '</span>';
+
+    var facts = [];
+    if (it.rating) {
+      facts.push('<span class="detail-score" aria-label="评分 ' + Number(it.rating).toFixed(1) + ' 分，满分 10 分">★ ' + Number(it.rating).toFixed(1) + '</span>');
+    }
+    if (it.year) facts.push('<span>' + esc(it.year) + '</span>');
+    facts.push('<span>' + esc(mediaLabel) + '</span>');
+    if (tvLabel) facts.push('<span>' + esc(tvLabel) + '</span>');
+    facts.push('<span class="badge ' + info.cls + '" title="' + esc(info.hint) + '">' + esc(info.label) + '</span>');
+
+    var tags = (it.genres || []).map(function (g) { return '<li>' + esc(g) + '</li>'; }).join('');
+
+    var acts = [];
+    if (it.status === "doubt" && it.has_nfo && it.has_poster) {
+      acts.push(actionBtn("confirm", "确认当前匹配", "primary"));
+    }
+    acts.push(actionBtn("rematch", "重新匹配", ""));
+    acts.push(actionBtn("rescrape", "重新刮削", ""));
+    if (it.manual_done) {
+      acts.push(actionBtn("manual", "恢复待刮削", "", ' data-done="0"'));
+    } else if (it.media_type === "tv" && it.has_nfo && it.has_poster) {
+      acts.push(it.finished
+        ? actionBtn("finish", "取消完结", "", ' data-finished="0"')
+        : actionBtn("finish", "设为完结", "", ' data-finished="1"'));
+    } else {
+      acts.push(actionBtn("manual", "标记完成", "", ' data-done="1"'));
+    }
+    if (String(it.tmdb_id || "").trim()) {
+      acts.push(actionBtn("clear", "取消匹配并完成", "danger"));
+    }
+
+    var html = '<div class="detail-hero">' +
+      '<div class="detail-poster" data-act="zoom-poster" title="点击放大">' + poster + '</div>' +
+      '<div class="detail-main">' +
+      '<h2 class="detail-name">' + esc(title) + '</h2>' +
+      '<div class="detail-facts">' + facts.join("") + '</div>' +
+      (tags ? '<ul class="detail-tags" aria-label="作品标签">' + tags + '</ul>' : '') +
+      '<div class="detail-actions" role="group" aria-label="刮削操作">' + acts.join("") + '</div>' +
+      '</div></div>';
+
+    html += '<div class="detail-cols"><div class="detail-story">';
+
+    // 简介
+    html += '<section><h3>简介</h3><p>' + esc(it.overview || "暂无简介") + '</p></section>';
+
+    // 演职人员
+    var actors = it.actors || [];
+    if (actors.length) {
+      var shown = detail.actorsOpen ? actors : actors.slice(0, 6);
+      html += '<section><div class="actors-head"><h3>演职人员</h3>' +
+        (actors.length > 6
+          ? '<button type="button" class="btn ghost" style="padding:4px 10px;font-size:12px" data-act="toggle-actors">' + (detail.actorsOpen ? "收起" : "查看全部 " + actors.length + " 人") + '</button>'
+          : '') +
+        '</div><ul class="actors">' +
+        shown.map(function (a) {
+          return '<li class="actor"><span class="actor-avatar">' + esc((a.name || "?").charAt(0)) + '</span>' +
+            '<span class="actor-text"><strong>' + esc(a.name) + '</strong>' +
+            (a.role ? '<small>' + esc(a.role) + '</small>' : '') + '</span></li>';
+        }).join("") + '</ul></section>';
+    }
+
+    // 分集
+    var seasons = it.seasons || [];
+    if (seasons.length) {
+      var cur = seasons[0];
+      for (var i = 0; i < seasons.length; i++) {
+        if (seasons[i].season === detail.season) cur = seasons[i];
+      }
+      html += '<section><div class="actors-head"><h3>分集</h3>';
+      if (seasons.length > 1) {
+        html += '<div class="season-bar">季度 <select id="detailSeason" class="select" aria-label="选择季度">' +
+          seasons.map(function (s) {
+            var name = s.season === 0 ? "特别篇" : "第 " + s.season + " 季";
+            return '<option value="' + s.season + '"' + (s.season === cur.season ? " selected" : "") + '>' + esc(name + " · " + s.count + " 集") + '</option>';
+          }).join("") + '</select></div>';
+      } else {
+        html += '<span class="hint">' + esc((cur.season === 0 ? "特别篇" : "第 " + cur.season + " 季") + " · " + cur.count + " 集") + '</span>';
+      }
+      html += '</div>';
+      if (cur.episodes && cur.episodes.length) {
+        html += '<ul class="episode-list">' + cur.episodes.map(function (ep) {
+          var epTitle = ep.title || ("第 " + ep.episode + " 集");
+          return '<li class="episode-row">' +
+            '<span class="ep-thumb">' + (ep.thumb_url ? '<img src="' + esc(ep.thumb_url) + '" alt="" loading="lazy">' : '') + '</span>' +
+            '<span class="ep-num">E' + pad2(ep.episode) + '</span>' +
+            '<span class="ep-title" title="' + esc(epTitle) + '">' + esc(epTitle) + '</span>' +
+            '<span class="ep-state ' + (ep.scraped ? "ok" : "miss") + '">' + (ep.scraped ? "已刮削" : "待刮削") + '</span>' +
+            '</li>';
+        }).join("") + '</ul>';
+      } else {
+        html += '<p class="hint">这个季度还没有分集。</p>';
+      }
+      html += '</section>';
+    }
+
+    html += '</div><aside class="detail-info" aria-label="刮削信息">' +
+      '<div class="info-head"><h3>刮削信息</h3><span class="badge ' + info.cls + '" title="' + esc(info.hint) + '">' + esc(info.label) + '</span></div>' +
+      '<dl class="info-list">' +
+      '<div><dt>TMDB</dt><dd>' + (String(it.tmdb_id || "").trim()
+        ? '<a href="https://www.themoviedb.org/' + (it.media_type === "tv" ? "tv" : "movie") + '/' + encodeURIComponent(it.tmdb_id) + '" target="_blank" rel="noopener noreferrer">' + esc(it.tmdb_id) + ' ↗</a>'
+        : '<span>—</span>') + '</dd></div>' +
+      '<div><dt>STRM 文件</dt><dd>' + esc(it.file_count || 0) + ' 个</dd></div>' +
+      '<div><dt>最后刮削</dt><dd>' + esc(fmtTime(it.last_scrape_at)) + '</dd></div>' +
+      '</dl>' +
+      '<div class="info-path">本地位置<br>' + esc(it.path || "/" + actKey) + '</div>' +
+      (it.last_error ? '<div class="info-error" title="' + esc(it.last_error) + '">' + esc(it.last_error) + '</div>' : '') +
+      '</aside></div>';
+
+    body.innerHTML = html;
+  }
+
+  function rerenderDetailPreserveScroll() {
+    var body = $("detailBody");
+    var top = body.scrollTop;
+    renderDetail();
+    body.scrollTop = top;
+  }
+
+  function navigateDetail(delta) {
+    if (!state.loaded.length || !detail.key) return;
+    var idx = -1;
+    for (var i = 0; i < state.loaded.length; i++) {
+      if (state.loaded[i].key === detail.key) { idx = i; break; }
+    }
+    if (idx < 0) idx = 0;
+    var next = (idx + delta + state.loaded.length) % state.loaded.length;
+    openDetail(state.loaded[next].key);
+  }
+
+  function runAction(promise, okMsg) {
+    return promise.then(function () {
+      toast(okMsg, "ok");
+      refreshAfterChange();
+      setTimeout(refreshAfterChange, 900);
+    }).catch(function (err) {
+      toast(err.message, "error");
+    });
+  }
+
+  function handleDetailAction(act, el) {
+    var it = detail.data;
+    if (!it) return;
+    var title = (it.title || "该影片").trim();
+    if (act === "toggle-actors") {
+      detail.actorsOpen = !detail.actorsOpen;
+      rerenderDetailPreserveScroll();
+      return;
+    }
+    if (act === "retry-detail") {
+      loadDetail(detail.key, false);
+      return;
+    }
+    if (act === "zoom-poster") {
+      openPosterPreview(it.poster_url, title);
+      return;
+    }
+    if (act === "confirm") {
+      runAction(api("POST", "/api/items/confirm", { key: detail.key }), "已确认当前匹配");
+      return;
+    }
+    if (act === "manual") {
+      var done = el.getAttribute("data-done") === "1";
+      if (!done) {
+        runAction(api("POST", "/api/items/manual", { key: detail.key, done: false }), "已恢复待刮削");
+        return;
+      }
+      confirmDialog({
+        title: "标记完成",
+        message: "将「" + title + "」标记为完成：该作品将不再自动匹配 TMDB，需要时可用「重新刮削」恢复。确定继续？",
+        confirmText: "标记完成"
+      }).then(function (ok) {
+        if (!ok) return;
+        runAction(api("POST", "/api/items/manual", { key: detail.key, done: true }), "已标记完成");
+      });
+      return;
+    }
+    if (act === "finish") {
+      var finished = el.getAttribute("data-finished") === "1";
+      if (!finished) {
+        runAction(api("POST", "/api/items/finish", { key: detail.key, finished: false }), "已取消完结");
+        return;
+      }
+      confirmDialog({
+        title: "设为完结",
+        message: "将「" + title + "」设为完结：之后即使 TMDB 或本地有新集，刮削也不会再处理该目录。需要时可用「重新刮削」。确定继续？",
+        confirmText: "设为完结"
+      }).then(function (ok) {
+        if (!ok) return;
+        runAction(api("POST", "/api/items/finish", { key: detail.key, finished: true }), "已设为完结");
+      });
+      return;
+    }
+    if (act === "rescrape") {
+      runAction(api("POST", "/api/items/rescrape", { key: detail.key, overwrite: true }), "已开始后台重新刮削");
+      return;
+    }
+    if (act === "clear") {
+      requestClearMatch(detail.key, title).then(function (ok) {
+        if (ok && detail.key) loadDetail(detail.key, true);
+      });
+      return;
+    }
+    if (act === "rematch") {
+      openRematch();
+    }
+  }
+
+  function requestClearMatch(key, title) {
+    return confirmDialog({
+      title: "取消错误匹配",
+      message: "确认「" + title + "」在 TMDB 中没有对应影片？将清理由 STRM 刮削生成的匹配元数据并标记完成，网盘文件和 STRM 文件不受影响。",
+      confirmText: "取消匹配并完成",
+      danger: true
+    }).then(function (ok) {
+      if (!ok) return false;
+      return api("POST", "/api/items/clear", { key: key }).then(function () {
+        toast("已取消匹配并标记完成", "ok");
+        refreshAfterChange();
+        setTimeout(refreshAfterChange, 900);
+        return true;
+      }).catch(function (err) {
+        toast("取消匹配失败：" + err.message, "error");
+        return false;
+      });
+    });
+  }
+
+  /* ---------------- 重新匹配 ---------------- */
+
+  function openRematch() {
+    var it = detail.data || detail.item;
+    if (!it) return;
+    rematch.key = it.key || detail.key;
+    rematch.item = it;
+    rematch.results = [];
+    rematch.selected = null;
+    rematch.searching = false;
+    rematch.applying = false;
+    rematch.reqId++;
+    $("rematchPath").textContent = it.path || ("/" + (it.key || ""));
+    $("rematchType").value = it.media_type === "tv" ? "tv" : "movie";
+    $("rematchQuery").value = it.title || "";
+    $("rematchResults").innerHTML = '<p class="match-hint">填写片名或 TMDB ID 后点击「搜索」，可凭海报和类型选择</p>';
+    $("btnRematchApply").disabled = true;
+    $("btnRematchApply").textContent = "应用匹配";
+    $("btnRematchNone").classList.toggle("hidden", !String(it.tmdb_id || "").trim());
+    $("modalRematch").classList.remove("hidden");
+    setTimeout(function () { $("rematchQuery").focus(); }, 30);
+  }
+
+  function renderRematchResults() {
+    var box = $("rematchResults");
+    if (rematch.searching) {
+      box.innerHTML = '<p class="match-hint">搜索中…</p>';
+      $("btnRematchApply").disabled = true;
+      return;
+    }
+    if (!rematch.results.length) {
+      box.innerHTML = '<p class="match-hint">填写片名或 TMDB ID 后点击「搜索」，可凭海报和类型选择</p>';
+      $("btnRematchApply").disabled = true;
+      return;
+    }
+    box.innerHTML = rematch.results.map(function (c, idx) {
+      var title = c.title || c.original_title || "未命名";
+      var isTV = c.media_type === "tv";
+      return '<button type="button" class="match-card' + (rematch.selected === idx ? " active" : "") + '" data-idx="' + idx + '">' +
+        '<span class="match-poster" data-zoom="' + idx + '" title="' + (c.poster_url ? "点击放大" : "") + '">' +
+        (c.poster_url ? '<img src="' + esc(c.poster_url) + '" alt="" loading="lazy">' : '无图') + '</span>' +
+        '<span class="match-info">' +
+        '<span class="match-title" title="' + esc(title) + '">' + esc(title) + '</span>' +
+        '<span class="match-meta">' +
+        '<span class="match-type-tag' + (isTV ? " tv" : "") + '">' + (isTV ? "剧集" : "电影") + '</span>' +
+        (c.year ? '<span>' + esc(c.year) + '</span>' : '') +
+        (c.rating ? '<span class="match-score">★ ' + Number(c.rating).toFixed(1) + '</span>' : '') +
+        '<span>TMDB ' + esc(c.id) + '</span>' +
+        '</span>' +
+        (c.overview ? '<span class="match-overview">' + esc(c.overview) + '</span>' : '') +
+        '</span></button>';
+    }).join("");
+    $("btnRematchApply").disabled = rematch.selected === null;
+  }
+
+  function rematchSearch() {
+    var q = $("rematchQuery").value.trim();
+    if (!q) {
+      toast("请输入片名或 TMDB ID", "error");
+      $("rematchQuery").focus();
+      return;
+    }
+    var mt = $("rematchType").value;
+    var reqId = ++rematch.reqId;
+    rematch.searching = true;
+    rematch.results = [];
+    rematch.selected = null;
+    renderRematchResults();
+    api("GET", "/api/tmdb/search?q=" + encodeURIComponent(q) + "&media_type=" + encodeURIComponent(mt)).then(function (d) {
+      if (reqId !== rematch.reqId) return;
+      rematch.results = d.results || [];
+      rematch.selected = rematch.results.length ? 0 : null;
+      if (!rematch.results.length) toast("没有找到候选", "error");
+    }).catch(function (err) {
+      if (reqId !== rematch.reqId) return;
+      rematch.results = [];
+      rematch.selected = null;
+      toast("搜索失败：" + err.message, "error");
+    }).then(function () {
+      if (reqId !== rematch.reqId) return;
+      rematch.searching = false;
+      renderRematchResults();
+    });
+  }
+
+  function applyRematch() {
+    if (rematch.selected === null || rematch.applying) return;
+    var c = rematch.results[rematch.selected];
+    if (!c) return;
+    rematch.applying = true;
+    $("btnRematchApply").disabled = true;
+    $("btnRematchApply").textContent = "应用中…";
+    api("POST", "/api/items/rematch", {
+      key: rematch.key,
+      tmdb_id: String(c.id),
+      media_type: c.media_type
+    }).then(function () {
+      $("modalRematch").classList.add("hidden");
+      toast("已开始后台重新匹配", "ok");
+      refreshAfterChange();
+      setTimeout(refreshAfterChange, 900);
+    }).catch(function (err) {
+      toast("应用匹配失败：" + err.message, "error");
+    }).then(function () {
+      rematch.applying = false;
+      $("btnRematchApply").textContent = "应用匹配";
+      $("btnRematchApply").disabled = rematch.selected === null;
+    });
+  }
+
+  /* ---------------- 弹窗工具 ---------------- */
+
+  function confirmDialog(opts) {
+    return new Promise(function (resolve) {
+      confirmResolve = resolve;
+      $("confirmTitle").textContent = opts.title || "确认";
+      $("confirmMsg").textContent = opts.message || "";
+      var ok = $("confirmOk");
+      ok.textContent = opts.confirmText || "确定";
+      ok.className = "btn " + (opts.danger ? "danger" : "primary");
+      $("confirmCancel").textContent = opts.cancelText || "取消";
+      $("modalConfirm").classList.remove("hidden");
+    });
+  }
+
+  function settleConfirm(ok) {
+    $("modalConfirm").classList.add("hidden");
+    var resolve = confirmResolve;
+    confirmResolve = null;
+    if (resolve) resolve(ok);
+  }
+
+  function openPosterPreview(url, alt) {
+    if (!url) return;
+    var img = $("posterPreviewImg");
+    img.src = url;
+    img.alt = alt || "海报预览";
+    $("posterPreview").classList.remove("hidden");
+  }
+
+  function closePosterPreview() {
+    $("posterPreview").classList.add("hidden");
+    $("posterPreviewImg").removeAttribute("src");
+  }
+
+  function closeModalEl(modal) {
+    if (!modal) return;
+    modal.classList.add("hidden");
+    if (modal.id === "modalDetail") closeDetail();
+    if (modal.id === "modalRematch") rematch.reqId++;
   }
 
   /* ---------------- 日志 ---------------- */
@@ -323,118 +885,6 @@
       el.innerHTML = html;
       el.scrollTop = el.scrollHeight;
     }).catch(function () { /* 忽略日志加载失败 */ });
-  }
-
-  /* ---------------- 操作 ---------------- */
-
-  function findItem(key) {
-    for (var i = 0; i < state.loaded.length; i++) {
-      if (state.loaded[i].key === key) return state.loaded[i];
-    }
-    return null;
-  }
-
-  function afterAction(msg) {
-    toast(msg, "ok");
-    setTimeout(function () { loadItems(false); }, 500);
-  }
-
-  var rematchKey = "";
-  var clearKey = "";
-
-  function openModal(id) { $(id).classList.remove("hidden"); }
-  function closeModal(id) { $(id).classList.add("hidden"); }
-
-  function bindGrid() {
-    $("grid").addEventListener("click", function (ev) {
-      var btn = ev.target.closest("button[data-act]");
-      if (!btn) return;
-      var card = btn.closest(".card");
-      if (!card) return;
-      var key = card.getAttribute("data-key");
-      var it = findItem(key);
-      var act = btn.getAttribute("data-act");
-
-      if (act === "rescrape") {
-        btn.disabled = true;
-        api("POST", "/api/items/rescrape", { key: key, overwrite: true }).then(function () {
-          afterAction("已加入重新刮削队列");
-        }).catch(function (err) {
-          toast(err.message, "error");
-        }).then(function () { btn.disabled = false; });
-      } else if (act === "rematch") {
-        rematchKey = key;
-        $("rematchTarget").textContent = "作品：" + (it ? it.title : key) + "（" + (it ? it.folder : "") + "）";
-        $("rematchTmdbId").value = (it && it.tmdb_id) ? it.tmdb_id : "";
-        $("rematchType").value = (it && it.media_type === "tv") ? "tv" : "movie";
-        openModal("modalRematch");
-        setTimeout(function () { $("rematchTmdbId").focus(); }, 30);
-      } else if (act === "manual") {
-        var done = btn.getAttribute("data-done") === "1";
-        btn.disabled = true;
-        api("POST", "/api/items/manual", { key: key, done: done }).then(function () {
-          afterAction(done ? "已标记为手动完成" : "已恢复自动刮削");
-        }).catch(function (err) {
-          toast(err.message, "error");
-        }).then(function () { btn.disabled = false; });
-      } else if (act === "clear") {
-        clearKey = key;
-        $("clearTarget").textContent = "作品：" + (it ? it.title : key) + "（" + (it ? it.folder : "") + "）";
-        openModal("modalClear");
-      }
-    });
-  }
-
-  function bindModals() {
-    var closers = document.querySelectorAll("[data-close]");
-    for (var i = 0; i < closers.length; i++) {
-      closers[i].addEventListener("click", function (ev) {
-        var modal = ev.target.closest(".modal");
-        if (modal) modal.classList.add("hidden");
-      });
-    }
-    // 点击遮罩关闭
-    var modals = document.querySelectorAll(".modal");
-    for (var j = 0; j < modals.length; j++) {
-      modals[j].addEventListener("mousedown", function (ev) {
-        if (ev.target.classList.contains("modal")) ev.target.classList.add("hidden");
-      });
-    }
-    document.addEventListener("keydown", function (ev) {
-      if (ev.key === "Escape") {
-        var open = document.querySelectorAll(".modal:not(.hidden)");
-        for (var k = 0; k < open.length; k++) open[k].classList.add("hidden");
-      }
-    });
-
-    $("btnRematchSubmit").addEventListener("click", function () {
-      var id = $("rematchTmdbId").value.trim();
-      var mt = $("rematchType").value;
-      if (!/^\d+$/.test(id)) {
-        toast("请输入纯数字的 TMDB ID", "error");
-        $("rematchTmdbId").focus();
-        return;
-      }
-      var btn = this;
-      btn.disabled = true;
-      api("POST", "/api/items/rematch", { key: rematchKey, tmdb_id: id, media_type: mt }).then(function () {
-        closeModal("modalRematch");
-        afterAction("已提交重新匹配：" + mt + "/" + id);
-      }).catch(function (err) {
-        toast(err.message, "error");
-      }).then(function () { btn.disabled = false; });
-    });
-
-    $("btnClearSubmit").addEventListener("click", function () {
-      var btn = this;
-      btn.disabled = true;
-      api("POST", "/api/items/clear", { key: clearKey }).then(function () {
-        closeModal("modalClear");
-        afterAction("已清除刮削文件并标记为手动完成");
-      }).catch(function (err) {
-        toast(err.message, "error");
-      }).then(function () { btn.disabled = false; });
-    });
   }
 
   /* ---------------- 设置 ---------------- */
@@ -505,7 +955,7 @@
   function openSettings() {
     var hint = $("settingsHint");
     hint.textContent = "加载中…";
-    openModal("modalSettings");
+    $("modalSettings").classList.remove("hidden");
     api("GET", "/api/settings").then(function (d) {
       settingsData = d;
       fillSettings(d.settings || {});
@@ -519,26 +969,26 @@
     });
   }
 
-  function bindSettings() {
-    $("btnSettings").addEventListener("click", openSettings);
-    $("btnSettingsSave").addEventListener("click", function () {
-      if (!settingsData) return;
-      var payload = collectSettings();
-      var btn = this;
-      btn.disabled = true;
-      api("PUT", "/api/settings", payload).then(function (d) {
-        settingsData = d;
-        fillSettings(d.settings || {});
-        closeModal("modalSettings");
-        toast("设置已保存", "ok");
-        setTimeout(function () { loadItems(false); pollStatus(); }, 400);
-      }).catch(function (err) {
-        toast("保存失败：" + err.message, "error");
-      }).then(function () { btn.disabled = false; });
+  function saveSettings() {
+    if (!settingsData) return;
+    var btn = $("btnSettingsSave");
+    btn.disabled = true;
+    api("PUT", "/api/settings", collectSettings()).then(function (d) {
+      settingsData = d;
+      fillSettings(d.settings || {});
+      $("modalSettings").classList.add("hidden");
+      toast("设置已保存", "ok");
+      refreshAfterChange();
+      loadDirs();
+      pollStatus();
+    }).catch(function (err) {
+      toast("保存失败：" + err.message, "error");
+    }).then(function () {
+      btn.disabled = false;
     });
   }
 
-  /* ---------------- 工具栏与入口 ---------------- */
+  /* ---------------- 事件绑定 ---------------- */
 
   function bindToolbar() {
     var searchTimer = null;
@@ -548,76 +998,217 @@
       searchTimer = setTimeout(function () {
         if (v === state.keyword) return;
         state.keyword = v;
-        state.offset = 0;
-        loadItems(false);
+        resetAndLoad();
       }, 260);
     });
 
+    $("typeSeg").addEventListener("click", function (ev) {
+      var btn = ev.target.closest("button[data-type]");
+      if (!btn) return;
+      state.mediaType = btn.getAttribute("data-type");
+      state.tvUpdating = false;
+      $("btnUpdating").setAttribute("aria-pressed", "false");
+      var all = $("typeSeg").querySelectorAll("button");
+      for (var i = 0; i < all.length; i++) all[i].classList.toggle("active", all[i] === btn);
+      resetAndLoad();
+    });
+
+    $("btnUpdating").addEventListener("click", function () {
+      state.tvUpdating = !state.tvUpdating;
+      this.setAttribute("aria-pressed", state.tvUpdating ? "true" : "false");
+      if (state.tvUpdating) {
+        state.mediaType = "tv";
+        var all = $("typeSeg").querySelectorAll("button");
+        for (var i = 0; i < all.length; i++) {
+          all[i].classList.toggle("active", all[i].getAttribute("data-type") === "tv");
+        }
+      }
+      resetAndLoad();
+    });
+
     $("statusFilter").addEventListener("change", function () {
-      state.status = this.value;
-      state.offset = 0;
-      loadItems(false);
-      pollStatus();
+      state.status = this.value || "all";
+      resetAndLoad();
     });
-    $("typeFilter").addEventListener("change", function () {
-      state.mediaType = this.value;
-      state.offset = 0;
-      loadItems(false);
+
+    $("dirFilter").addEventListener("change", function () {
+      state.dir = this.value || "all";
+      resetAndLoad();
     });
+
     $("sortSelect").addEventListener("change", function () {
-      state.sort = this.value;
-      state.offset = 0;
-      loadItems(false);
+      state.sort = this.value || "added_desc";
+      resetAndLoad();
     });
-    $("btnReload").addEventListener("click", function () {
-      loadItems(false);
-      pollStatus();
-      if ($("logsBox").open) loadLogs();
-    });
-    $("btnMore").addEventListener("click", function () {
-      loadItems(true);
-    });
-    $("btnScan").addEventListener("click", function () {
+
+    $("btnRefresh").addEventListener("click", function () {
       var btn = this;
       btn.disabled = true;
       api("POST", "/api/scan", {}).then(function () {
-        toast("已触发全量扫描，稍后自动刷新", "ok");
-        setTimeout(pollStatus, 300);
+        toast("已触发重建刮削索引", "ok");
+        loadDirs();
+        refreshAfterChange();
+        setTimeout(pollStatus, 400);
       }).catch(function (err) {
-        toast("触发扫描失败：" + err.message, "error");
+        toast("重建索引失败：" + err.message, "error");
       }).then(function () {
-        setTimeout(function () { btn.disabled = false; }, 800);
+        setTimeout(function () { btn.disabled = false; }, 700);
       });
     });
-    $("stats").addEventListener("click", function (ev) {
-      var btn = ev.target.closest("button[data-status]");
-      if (!btn) return;
-      var st = btn.getAttribute("data-status");
-      state.status = (state.status === st) ? "" : st;
-      $("statusFilter").value = state.status;
-      state.offset = 0;
-      loadItems(false);
-      pollStatus();
+
+    function triggerScan(btn) {
+      if (btn) btn.disabled = true;
+      api("POST", "/api/scan", {}).then(function () {
+        toast("已开始刮削", "ok");
+        setTimeout(pollStatus, 300);
+      }).catch(function (err) {
+        toast("启动刮削失败：" + err.message, "error");
+      }).then(function () {
+        if (btn) setTimeout(function () { btn.disabled = false; }, 700);
+      });
+    }
+    $("btnScanTop").addEventListener("click", function () { triggerScan(this); });
+    $("btnScanEmpty").addEventListener("click", function () { triggerScan(this); });
+
+    $("btnNaming").addEventListener("click", function () {
+      $("modalNaming").classList.remove("hidden");
     });
+
+    $("wallFoot").addEventListener("click", function () {
+      if (state.hasMore && !state.loadingMore && !state.loading) loadItems(true);
+    });
+    window.addEventListener("scroll", function () {
+      if (!state.hasMore || state.loadingMore || state.loading) return;
+      if (window.innerHeight + window.scrollY >= document.body.offsetHeight - 360) loadItems(true);
+    }, { passive: true });
+
     $("logsBox").addEventListener("toggle", function () {
       if (this.open) loadLogs();
     });
   }
 
+  function bindGrid() {
+    $("grid").addEventListener("click", function (ev) {
+      var card = ev.target.closest(".card");
+      if (!card) return;
+      var key = card.getAttribute("data-key");
+      if (key) openDetail(key);
+    });
+  }
+
+  function bindDetail() {
+    $("detailBody").addEventListener("click", function (ev) {
+      var el = ev.target.closest("[data-act]");
+      if (el) {
+        handleDetailAction(el.getAttribute("data-act"), el);
+      }
+    });
+    $("detailBody").addEventListener("change", function (ev) {
+      if (ev.target && ev.target.id === "detailSeason") {
+        detail.season = parseInt(ev.target.value, 10);
+        rerenderDetailPreserveScroll();
+      }
+    });
+    $("btnPrevWork").addEventListener("click", function () { navigateDetail(-1); });
+    $("btnNextWork").addEventListener("click", function () { navigateDetail(1); });
+  }
+
+  function bindRematch() {
+    $("btnRematchSearch").addEventListener("click", rematchSearch);
+    $("rematchQuery").addEventListener("keydown", function (ev) {
+      if (ev.key === "Enter") {
+        ev.preventDefault();
+        rematchSearch();
+      }
+    });
+    $("rematchResults").addEventListener("click", function (ev) {
+      var zoom = ev.target.closest("[data-zoom]");
+      if (zoom) {
+        ev.stopPropagation();
+        var zc = rematch.results[parseInt(zoom.getAttribute("data-zoom"), 10)];
+        if (zc && zc.poster_url) {
+          openPosterPreview(zc.poster_url.replace("size=w185", "size=w500"), zc.title || "海报预览");
+        }
+        return;
+      }
+      var card = ev.target.closest(".match-card");
+      if (!card) return;
+      var idx = parseInt(card.getAttribute("data-idx"), 10);
+      if (isNaN(idx)) return;
+      rematch.selected = idx;
+      var cards = $("rematchResults").querySelectorAll(".match-card");
+      for (var i = 0; i < cards.length; i++) {
+        cards[i].classList.toggle("active", i === idx);
+      }
+      $("btnRematchApply").disabled = rematch.applying;
+    });
+    $("btnRematchApply").addEventListener("click", applyRematch);
+    $("btnRematchNone").addEventListener("click", function () {
+      var it = rematch.item || detail.data;
+      if (!it || !String(it.tmdb_id || "").trim()) return;
+      var key = rematch.key;
+      requestClearMatch(key, it.title || "该影片").then(function (ok) {
+        if (ok) {
+          $("modalRematch").classList.add("hidden");
+          if (detail.key) loadDetail(detail.key, true);
+        }
+      });
+    });
+  }
+
+  function bindModals() {
+    var closers = document.querySelectorAll("[data-close]");
+    for (var i = 0; i < closers.length; i++) {
+      closers[i].addEventListener("click", function (ev) {
+        var modal = ev.target.closest(".modal");
+        if (modal) closeModalEl(modal);
+      });
+    }
+    var modals = document.querySelectorAll(".modal");
+    for (var j = 0; j < modals.length; j++) {
+      modals[j].addEventListener("mousedown", function (ev) {
+        if (ev.target !== this) return;
+        if (this.id === "modalConfirm") settleConfirm(false);
+        else closeModalEl(this);
+      });
+    }
+    $("confirmOk").addEventListener("click", function () { settleConfirm(true); });
+    $("confirmCancel").addEventListener("click", function () { settleConfirm(false); });
+
+    $("posterPreview").addEventListener("click", function (ev) {
+      if (ev.target.id !== "posterPreviewImg") closePosterPreview();
+    });
+
+    document.addEventListener("keydown", function (ev) {
+      if (ev.key !== "Escape") return;
+      if (!$("posterPreview").classList.contains("hidden")) {
+        closePosterPreview();
+        return;
+      }
+      if (!$("modalConfirm").classList.contains("hidden")) {
+        settleConfirm(false);
+        return;
+      }
+      var open = document.querySelectorAll(".modal:not(.hidden)");
+      for (var k = open.length - 1; k >= 0; k--) closeModalEl(open[k]);
+    });
+  }
+
+  function bindSettings() {
+    $("btnSettings").addEventListener("click", openSettings);
+    $("btnSettings2").addEventListener("click", openSettings);
+    $("btnSettingsSave").addEventListener("click", saveSettings);
+  }
+
   function boot() {
     bindToolbar();
     bindGrid();
+    bindDetail();
+    bindRematch();
     bindModals();
     bindSettings();
-    // 从地址栏恢复筛选，方便刷新后保持
-    try {
-      var sp = new URLSearchParams(location.search);
-      if (sp.get("q")) { state.keyword = sp.get("q"); $("searchInput").value = state.keyword; }
-      if (sp.get("status")) { state.status = sp.get("status"); $("statusFilter").value = state.status; }
-      if (sp.get("type")) { state.mediaType = sp.get("type"); $("typeFilter").value = state.mediaType; }
-      if (sp.get("sort")) { state.sort = sp.get("sort"); $("sortSelect").value = state.sort; }
-    } catch (e) { /* ignore */ }
-
+    setupObserver();
+    loadDirs();
     pollStatus();
     loadItems(false);
     setInterval(pollStatus, 2500);

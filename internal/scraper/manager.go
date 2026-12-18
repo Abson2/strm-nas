@@ -259,7 +259,7 @@ func (m *Manager) Reconcile(ctx context.Context, reason string) error {
 		p.LastScanReason = reason
 	})
 
-	works, err := ScanWorks(m.root, cfg.ExcludeDirs)
+	works, err := ScanWorks(m.root, m.excludeDirsForScan(cfg))
 	if err != nil {
 		m.setProgress(func(p *Progress) {
 			p.Scanning = false
@@ -270,7 +270,7 @@ func (m *Manager) Reconcile(ctx context.Context, reason string) error {
 		return err
 	}
 
-	excludes := normalizeExcludeDirs(cfg.ExcludeDirs)
+	excludes := normalizeExcludeDirs(m.excludeDirsForScan(cfg))
 	workMap := make(map[string]Work, len(works))
 	for _, w := range works {
 		workMap[w.Key] = w
@@ -290,7 +290,7 @@ func (m *Manager) Reconcile(ctx context.Context, reason string) error {
 		}
 		if n := m.cleanupRemovedWorkLocked(ws, cfg.DryRun); n > 0 {
 			cleanupCount += n
-			m.log.Infof("作品已删除：%s（清理 %d 个刮削文件）", key, n)
+			m.log.Infof("作品已删除：%s（%d 个刮削文件移入回收站）", key, n)
 		}
 		delete(m.state.Works, key)
 	}
@@ -308,7 +308,7 @@ func (m *Manager) Reconcile(ctx context.Context, reason string) error {
 		if len(removed) > 0 {
 			if n := m.cleanupRemovedStrmLocked(ws, removed, cfg.DryRun); n > 0 {
 				cleanupCount += n
-				m.log.Infof("检测到 .strm 删除：%s（清理 %d 个文件）", w.Key, n)
+				m.log.Infof("检测到 .strm 删除：%s（%d 个刮削文件移入回收站）", w.Key, n)
 			}
 		}
 		// 2.2 季级生成文件（季海报/季 NFO）对应的季已不存在 → 清理
@@ -367,7 +367,7 @@ func diffRemoved(prev, cur []string) []string {
 
 // needsScrape 判断作品是否还需要（增量）刮削。
 func needsScrape(w Work, ws *WorkState, cfg settings.Settings) bool {
-	if ws.ManualDone {
+	if ws.ManualDone || ws.Finished {
 		return false
 	}
 	// 根 NFO / 海报缺失
@@ -471,7 +471,7 @@ func (m *Manager) processJob(parent context.Context, job *Job) {
 		p.Current = ""
 	})
 
-	works, err := ScanWorks(m.root, cfg.ExcludeDirs)
+	works, err := ScanWorks(m.root, m.excludeDirsForScan(cfg))
 	if err != nil {
 		m.failJob(job, nil, fmt.Errorf("扫描目录失败：%w", err))
 		return
@@ -489,7 +489,7 @@ func (m *Manager) processJob(parent context.Context, job *Job) {
 		m.stateMu.Lock()
 		if ws := m.state.Works[job.Key]; ws != nil {
 			if n := m.cleanupRemovedWorkLocked(ws, cfg.DryRun); n > 0 {
-				m.log.Infof("作品已删除：%s（清理 %d 个刮削文件）", job.Key, n)
+				m.log.Infof("作品已删除：%s（%d 个刮削文件移入回收站）", job.Key, n)
 			}
 			delete(m.state.Works, job.Key)
 			_ = saveState(m.statePath(), m.state)
@@ -562,6 +562,8 @@ func (m *Manager) processJob(parent context.Context, job *Job) {
 		ws.Title = detail.DisplayTitle()
 		ws.Year = detail.Year()
 		ws.TMDBID = strconv.Itoa(detail.ID)
+		ws.Overview = detail.Overview
+		ws.Rating = detail.VoteAverage
 		ws.Doubt = doubt
 		ws.Pending = summary.Pending
 		ws.EPLocal = summary.EPLocal
@@ -571,6 +573,8 @@ func (m *Manager) processJob(parent context.Context, job *Job) {
 		ws.NoLogo = summary.NoLogo
 		ws.NoActors = summary.NoActors
 		ws.ManualDone = false
+		ws.Finished = false
+		ws.Ended = detail.MediaType == MediaTypeTV && strings.EqualFold(strings.TrimSpace(detail.Status), "Ended")
 		ws.LastError = ""
 		ws.RetryCount = 0
 		ws.NextRetryAt = ""
@@ -727,6 +731,67 @@ func (m *Manager) SetManualDone(key string, done bool) error {
 	return nil
 }
 
+// SetFinished 设置/取消「完结」：完结后的剧集不再自动刮削新集，手动重新刮削可恢复。
+func (m *Manager) SetFinished(key string, finished bool) error {
+	key = strings.TrimSpace(key)
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
+	m.stateMu.Lock()
+	defer m.stateMu.Unlock()
+	ws := m.state.Works[key]
+	if ws == nil {
+		return fmt.Errorf("作品不存在：%s", key)
+	}
+	if ws.MediaType != MediaTypeTV {
+		return fmt.Errorf("只有剧集可以设为完结")
+	}
+	ws.Finished = finished
+	ws.NextRetryAt = ""
+	ws.RetryCount = 0
+	if finished {
+		ws.LastError = ""
+	}
+	ws.Status = deriveStatus(ws)
+	ws.UpdatedAt = nowStr()
+	if err := saveState(m.statePath(), m.state); err != nil {
+		return err
+	}
+	if finished {
+		m.log.Infof("已设为完结：%s", key)
+	} else {
+		m.log.Infof("已取消完结：%s", key)
+		m.TriggerScan("manual-unfinish")
+	}
+	return nil
+}
+
+// ConfirmMatch 确认自动匹配结果：清除存疑状态，保留已写入的元数据。
+func (m *Manager) ConfirmMatch(key string) error {
+	key = strings.TrimSpace(key)
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
+	m.stateMu.Lock()
+	defer m.stateMu.Unlock()
+	ws := m.state.Works[key]
+	if ws == nil {
+		return fmt.Errorf("作品不存在：%s", key)
+	}
+	ws.Doubt = false
+	if ws.Pending != nil && ws.Pending.Status == "doubt" {
+		ws.Pending = nil
+	}
+	ws.LastError = ""
+	ws.NextRetryAt = ""
+	ws.RetryCount = 0
+	ws.Status = deriveStatus(ws)
+	ws.UpdatedAt = nowStr()
+	if err := saveState(m.statePath(), m.state); err != nil {
+		return err
+	}
+	m.log.Infof("已确认当前匹配：%s", key)
+	return nil
+}
+
 // ClearGenerated 清除某作品由刮削产生的元数据文件，并停止自动刮削（设为手动完成）。
 func (m *Manager) ClearGenerated(key string) error {
 	key = strings.TrimSpace(key)
@@ -734,7 +799,7 @@ func (m *Manager) ClearGenerated(key string) error {
 	defer m.opMu.Unlock()
 	cfg := m.st.Get()
 
-	works, _ := ScanWorks(m.root, cfg.ExcludeDirs)
+	works, _ := ScanWorks(m.root, m.excludeDirsForScan(cfg))
 	var w *Work
 	for i := range works {
 		if works[i].Key == key {
@@ -755,7 +820,7 @@ func (m *Manager) ClearGenerated(key string) error {
 		deleted = m.clearWorkMetadataLocked(*w, ws, cfg.DryRun)
 	} else {
 		for rel := range ws.Generated {
-			if m.deleteFileLocked(rel, cfg.DryRun) {
+			if m.moveToTrashLocked(rel, cfg.DryRun) {
 				deleted++
 			}
 		}
@@ -766,6 +831,9 @@ func (m *Manager) ClearGenerated(key string) error {
 	ws.Doubt = false
 	ws.Pending = nil
 	ws.EpTMDB = 0
+	ws.Overview = ""
+	ws.Rating = 0
+	ws.Ended = false
 	ws.NoBackdrop, ws.NoLogo, ws.NoActors = false, false, false
 	ws.LastError = ""
 	ws.NextRetryAt = ""
@@ -783,7 +851,7 @@ func (m *Manager) ClearGenerated(key string) error {
 	if err := saveState(m.statePath(), m.state); err != nil {
 		return err
 	}
-	m.log.Infof("已清除刮削文件：%s（%d 个文件），已停止自动刮削", key, deleted)
+	m.log.Infof("已清除刮削文件：%s（%d 个文件移入回收站），已停止自动刮削", key, deleted)
 	return nil
 }
 

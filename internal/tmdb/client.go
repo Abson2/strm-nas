@@ -230,6 +230,7 @@ type Detail struct {
 	PosterPath       string   `json:"poster_path"`
 	BackdropPath     string   `json:"backdrop_path"`
 	VoteAverage      float64  `json:"vote_average"`
+	Status           string   `json:"status"` // 剧集播出状态：Returning Series / Ended / Canceled 等
 	Genres           []Genre  `json:"genres"`
 	NumberOfEpisodes int      `json:"number_of_episodes"`
 	OriginalLanguage string   `json:"original_language"`

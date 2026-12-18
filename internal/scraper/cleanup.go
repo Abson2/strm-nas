@@ -1,12 +1,17 @@
 package scraper
 
 import (
+	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
+
+	"strm-nas/internal/settings"
 )
 
 // 刮削元数据图片文件名关键词（海报/背景/缩略图/季图等）。
@@ -40,8 +45,102 @@ func stemMetadataPaths(stemAbs string) []string {
 	}
 }
 
-// deleteFileLocked 安全删除库根内的普通文件。返回是否真的执行了删除（dry-run 下按会删除计数）。
-func (m *Manager) deleteFileLocked(rel string, dryRun bool) bool {
+// trashRoot 返回回收站根目录：优先 trash_dir 设置（相对路径按数据目录解析），
+// 留空用 <DATA_DIR>/trash；若设置指向库根或其祖先目录则回退默认位置，避免把整库移走。
+func (m *Manager) trashRoot(cfg settings.Settings) string {
+	fallback := filepath.Join(m.dataDir, "trash")
+	dir := strings.TrimSpace(cfg.TrashDir)
+	if dir == "" {
+		return fallback
+	}
+	if !filepath.IsAbs(dir) {
+		dir = filepath.Join(m.dataDir, dir)
+	}
+	dir = filepath.Clean(dir)
+	if samePath(dir, m.root) || isInside(dir, m.root) {
+		return fallback
+	}
+	return dir
+}
+
+// excludeDirsForScan 返回扫描/清理需要排除的目录（设置里的排除目录 + 位于库内的回收站目录）。
+func (m *Manager) excludeDirsForScan(cfg settings.Settings) []string {
+	out := append([]string(nil), cfg.ExcludeDirs...)
+	trash := m.trashRoot(cfg)
+	if isInside(m.root, trash) && !samePath(trash, m.root) {
+		if rel, err := filepath.Rel(m.root, trash); err == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			out = append(out, filepath.ToSlash(rel))
+		}
+	}
+	return out
+}
+
+// uniqueTrashDest 目标已存在时在文件名后追加时间戳，避免覆盖回收站里原有的文件。
+func uniqueTrashDest(dst string) string {
+	if !fileExists(dst) {
+		return dst
+	}
+	ext := filepath.Ext(dst)
+	base := strings.TrimSuffix(dst, ext)
+	ts := time.Now().Format("20060102-150405")
+	cand := base + "." + ts + ext
+	for i := 1; fileExists(cand); i++ {
+		cand = fmt.Sprintf("%s.%s-%d%s", base, ts, i, ext)
+	}
+	return cand
+}
+
+// moveFileToTrash 把 src 移动到 dst：同一文件系统直接 rename，跨文件系统（媒体目录与数据目录常为不同挂载）则复制后删除源文件。
+func moveFileToTrash(src, dst string) error {
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		return err
+	}
+	if err := os.Rename(src, dst); err == nil {
+		return nil
+	} else if os.IsNotExist(err) {
+		return err
+	}
+	return copyFileExclusive(src, dst)
+}
+
+// copyFileExclusive 跨文件系统移动的回退路径：复制内容与权限到新文件（不覆盖已存在目标），再删除源文件。
+func copyFileExclusive(src, dst string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	info, err := in.Stat()
+	if err != nil {
+		return err
+	}
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_EXCL, info.Mode().Perm())
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		_ = out.Close()
+		_ = os.Remove(dst)
+		return err
+	}
+	if err := out.Sync(); err != nil {
+		_ = out.Close()
+		_ = os.Remove(dst)
+		return err
+	}
+	if err := out.Close(); err != nil {
+		_ = os.Remove(dst)
+		return err
+	}
+	if err := os.Remove(src); err != nil {
+		return fmt.Errorf("已复制到回收站但删除源文件失败：%w", err)
+	}
+	return nil
+}
+
+// moveToTrashLocked 把库根内的刮削产物移入回收站（保留相对路径），绝不直接删除。
+// 返回是否真的移动了（dry-run 下按会移动计数）。
+func (m *Manager) moveToTrashLocked(rel string, dryRun bool) bool {
 	rel = strings.TrimPrefix(filepath.ToSlash(strings.TrimSpace(rel)), "/")
 	if rel == "" || rel == "." || rel == ".." || strings.HasPrefix(rel, "../") || strings.Contains(rel, "/../") {
 		return false
@@ -54,17 +153,21 @@ func (m *Manager) deleteFileLocked(rel string, dryRun bool) bool {
 	if err != nil || !st.Mode().IsRegular() {
 		return false
 	}
-	if dryRun {
-		m.log.Infof("[dry-run] 将删除 %s", rel)
-		return true
-	}
-	if err := os.Remove(abs); err != nil {
-		if !os.IsNotExist(err) {
-			m.log.Warnf("删除文件失败 %s：%v", rel, err)
-		}
+	trash := m.trashRoot(m.st.Get())
+	if samePath(trash, m.root) || isInside(trash, abs) {
+		m.log.Warnf("回收站目录配置无效（%s），已跳过清理 %s", trash, rel)
 		return false
 	}
-	m.log.Infof("已同步删除 %s", rel)
+	dst := uniqueTrashDest(filepath.Join(trash, filepath.FromSlash(rel)))
+	if dryRun {
+		m.log.Infof("[dry-run] 将移入回收站 %s", rel)
+		return true
+	}
+	if err := moveFileToTrash(abs, dst); err != nil {
+		m.log.Warnf("移入回收站失败 %s：%v（原文件已保留）", rel, err)
+		return false
+	}
+	m.log.Infof("已移入回收站 %s", rel)
 	return true
 }
 
@@ -81,7 +184,7 @@ func (m *Manager) cleanupRemovedStrmLocked(ws *WorkState, removedRel []string, d
 	// 1) 清单中关联到被删 .strm 的生成文件
 	for rel, gf := range ws.Generated {
 		if gf.Source != "" && removedSet[gf.Source] {
-			if m.deleteFileLocked(rel, dryRun) {
+			if m.moveToTrashLocked(rel, dryRun) {
 				deleted++
 			}
 			delete(ws.Generated, rel)
@@ -96,7 +199,7 @@ func (m *Manager) cleanupRemovedStrmLocked(ws *WorkState, removedRel []string, d
 				delete(ws.Generated, rel)
 				continue
 			}
-			if m.deleteFileLocked(rel, dryRun) {
+			if m.moveToTrashLocked(rel, dryRun) {
 				deleted++
 			}
 		}
@@ -124,7 +227,7 @@ func (m *Manager) cleanupSeasonEntriesLocked(ws *WorkState, w Work, dryRun bool)
 		if err != nil || present[n] {
 			continue
 		}
-		if m.deleteFileLocked(rel, dryRun) {
+		if m.moveToTrashLocked(rel, dryRun) {
 			deleted++
 		}
 		delete(ws.Generated, rel)
@@ -136,7 +239,7 @@ func (m *Manager) cleanupSeasonEntriesLocked(ws *WorkState, w Work, dryRun bool)
 func (m *Manager) cleanupRemovedWorkLocked(ws *WorkState, dryRun bool) int {
 	deleted := 0
 	for rel := range ws.Generated {
-		if m.deleteFileLocked(rel, dryRun) {
+		if m.moveToTrashLocked(rel, dryRun) {
 			deleted++
 		}
 		delete(ws.Generated, rel)
@@ -157,7 +260,7 @@ func (m *Manager) cleanupRemovedWorkLocked(ws *WorkState, dryRun bool) int {
 func (m *Manager) clearWorkMetadataLocked(w Work, ws *WorkState, dryRun bool) int {
 	deleted := 0
 	for rel := range ws.Generated {
-		if m.deleteFileLocked(rel, dryRun) {
+		if m.moveToTrashLocked(rel, dryRun) {
 			deleted++
 		}
 		delete(ws.Generated, rel)
@@ -175,7 +278,7 @@ func (m *Manager) deleteStemMetadataLocked(stemAbs string, dryRun bool) int {
 	deleted := 0
 	for _, p := range stemMetadataPaths(stemAbs) {
 		rel := relUnder(m.root, p)
-		if m.deleteFileLocked(rel, dryRun) {
+		if m.moveToTrashLocked(rel, dryRun) {
 			deleted++
 		}
 	}
@@ -195,7 +298,7 @@ func (m *Manager) cleanupDirMetadataLocked(dir string, dryRun bool) int {
 		if !isScrapedMetadataFile(d.Name()) {
 			return nil
 		}
-		if m.deleteFileLocked(relUnder(m.root, path), dryRun) {
+		if m.moveToTrashLocked(relUnder(m.root, path), dryRun) {
 			deleted++
 		}
 		return nil

@@ -77,7 +77,7 @@ func TestStaticAssetsServed(t *testing.T) {
 		}
 	}
 	idx := doReq(t, h, "GET", "/", nil).Body.String()
-	for _, needle := range []string{"app.js", "style.css", "modalSettings", "progressBar"} {
+	for _, needle := range []string{"app.js", "style.css", "modalSettings", "progressBar", "modalDetail", "modalRematch", "modalNaming", "posterPreview", "dirFilter"} {
 		if !strings.Contains(idx, needle) {
 			t.Fatalf("index.html missing %q", needle)
 		}
@@ -243,5 +243,94 @@ func TestStatusItemsScanAndValidation(t *testing.T) {
 	}
 	if logs.Lines == nil {
 		t.Fatalf("logs.lines must be array, got null")
+	}
+}
+
+func TestDashboardRoutes(t *testing.T) {
+	s, root, dataDir := newTestServer(t)
+	for _, d := range []string{"电影", "剧集", ".hidden"} {
+		if err := os.MkdirAll(filepath.Join(root, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	h := s.Handler()
+
+	rec := doReq(t, h, "GET", "/api/dirs", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("dirs = %d: %s", rec.Code, rec.Body.String())
+	}
+	var dirs struct {
+		Dirs []string `json:"dirs"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &dirs); err != nil {
+		t.Fatal(err)
+	}
+	if len(dirs.Dirs) != 2 || dirs.Dirs[0] != "剧集" || dirs.Dirs[1] != "电影" {
+		t.Fatalf("dirs = %v, want [剧集 电影]", dirs.Dirs)
+	}
+
+	if rec := doReq(t, h, "GET", "/api/items/detail", nil); rec.Code != http.StatusBadRequest {
+		t.Fatalf("detail without key = %d, want 400", rec.Code)
+	}
+	if rec := doReq(t, h, "GET", "/api/items/detail?key=nope", nil); rec.Code != http.StatusNotFound {
+		t.Fatalf("detail unknown key = %d, want 404", rec.Code)
+	}
+
+	for _, tc := range []struct {
+		path string
+		body map[string]any
+	}{
+		{"/api/items/confirm", map[string]any{"key": "nope"}},
+		{"/api/items/finish", map[string]any{"key": "nope", "finished": true}},
+	} {
+		rec := doReq(t, h, "POST", tc.path, tc.body)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("POST %s = %d, want 400: %s", tc.path, rec.Code, rec.Body.String())
+		}
+	}
+
+	if rec := doReq(t, h, "GET", "/api/tmdb/search?q=", nil); rec.Code != http.StatusBadRequest {
+		t.Fatalf("tmdb search empty q = %d, want 400", rec.Code)
+	}
+	for _, p := range []string{
+		"/api/tmdb/image",
+		"/api/tmdb/image?path=../etc/passwd",
+		"/api/tmdb/image?path=%2Fmatrix.jpg&size=original",
+	} {
+		if rec := doReq(t, h, "GET", p, nil); rec.Code != http.StatusNotFound {
+			t.Fatalf("GET %s = %d, want 404", p, rec.Code)
+		}
+	}
+
+	// 列表筛选参数（分组/目录/追更中）应被接受
+	for _, p := range []string{
+		"/api/items?status=scraped&dir=%E7%94%B5%E5%BD%B1&tv_state=updating&sort=added_desc",
+		"/api/items?status=missing&media_type=tv&sort=year_asc",
+	} {
+		if rec := doReq(t, h, "GET", p, nil); rec.Code != http.StatusOK {
+			t.Fatalf("GET %s = %d", p, rec.Code)
+		}
+	}
+
+	// 回收站目录设置可通过面板保存并持久化
+	rec = doReq(t, h, "PUT", "/api/settings", map[string]any{
+		"tmdb_api_key":        maskedKey,
+		"tmdb_language":       "zh-CN",
+		"request_interval_ms": 250,
+		"write_mode":          "missing_only",
+		"exclude_dirs":        []string{"#recycle"},
+		"poll_interval_sec":   30,
+		"debounce_ms":         1500,
+		"trash_dir":           "my-trash",
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT settings trash_dir = %d: %s", rec.Code, rec.Body.String())
+	}
+	st, err := settings.Load(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := st.Get().TrashDir; got != "my-trash" {
+		t.Fatalf("trash_dir = %q, want my-trash", got)
 	}
 }

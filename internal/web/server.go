@@ -42,11 +42,17 @@ func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/status", s.handleStatus)
 	mux.HandleFunc("GET /api/items", s.handleItems)
+	mux.HandleFunc("GET /api/items/detail", s.handleItemDetail)
+	mux.HandleFunc("GET /api/dirs", s.handleDirs)
 	mux.HandleFunc("GET /api/poster", s.handlePoster)
+	mux.HandleFunc("GET /api/tmdb/search", s.handleTMDBSearch)
+	mux.HandleFunc("GET /api/tmdb/image", s.handleTMDBImage)
 	mux.HandleFunc("POST /api/scan", s.handleScan)
 	mux.HandleFunc("POST /api/items/rescrape", s.handleRescrape)
 	mux.HandleFunc("POST /api/items/rematch", s.handleRematch)
 	mux.HandleFunc("POST /api/items/manual", s.handleManual)
+	mux.HandleFunc("POST /api/items/finish", s.handleFinish)
+	mux.HandleFunc("POST /api/items/confirm", s.handleConfirm)
 	mux.HandleFunc("POST /api/items/clear", s.handleClear)
 	mux.HandleFunc("GET /api/settings", s.handleGetSettings)
 	mux.HandleFunc("PUT /api/settings", s.handlePutSettings)
@@ -123,11 +129,60 @@ func (s *Server) handleItems(w http.ResponseWriter, r *http.Request) {
 		Keyword:   q.Get("q"),
 		Status:    q.Get("status"),
 		MediaType: q.Get("media_type"),
+		TVState:   q.Get("tv_state"),
+		Dir:       q.Get("dir"),
 		Sort:      q.Get("sort"),
 		Offset:    offset,
 		Limit:     limit,
 	})
 	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleItemDetail(w http.ResponseWriter, r *http.Request) {
+	key := strings.TrimSpace(r.URL.Query().Get("key"))
+	if key == "" {
+		writeErr(w, http.StatusBadRequest, "缺少作品标识")
+		return
+	}
+	detail, err := s.m.WorkDetail(key)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, detail)
+}
+
+func (s *Server) handleDirs(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{"dirs": s.m.ListDirs()})
+}
+
+func (s *Server) handleTMDBSearch(w http.ResponseWriter, r *http.Request) {
+	q := strings.TrimSpace(r.URL.Query().Get("q"))
+	if q == "" {
+		writeErr(w, http.StatusBadRequest, "请输入片名")
+		return
+	}
+	results, err := s.m.SearchCandidates(r.Context(), r.URL.Query().Get("media_type"), q)
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"results": results})
+}
+
+func (s *Server) handleTMDBImage(w http.ResponseWriter, r *http.Request) {
+	data, err := s.m.FetchTMDBImage(r.Context(), r.URL.Query().Get("path"), r.URL.Query().Get("size"))
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	ct := http.DetectContentType(data)
+	if !strings.HasPrefix(ct, "image/") {
+		ct = "image/jpeg"
+	}
+	w.Header().Set("Content-Type", ct)
+	w.Header().Set("Cache-Control", "public, max-age=3600")
+	_, _ = w.Write(data)
 }
 
 func (s *Server) handlePoster(w http.ResponseWriter, r *http.Request) {
@@ -207,6 +262,35 @@ func (s *Server) handleManual(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.m.SetManualDone(req.Key, req.Done); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleFinish(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Key      string `json:"key"`
+		Finished bool   `json:"finished"`
+	}
+	if !decodeBody(w, r, &req) {
+		return
+	}
+	if err := s.m.SetFinished(req.Key, req.Finished); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleConfirm(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Key string `json:"key"`
+	}
+	if !decodeBody(w, r, &req) {
+		return
+	}
+	if err := s.m.ConfirmMatch(req.Key); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}

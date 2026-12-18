@@ -63,9 +63,13 @@ type episodeNFO struct {
 
 // WorkNFOMeta 从已有根 NFO 中读出的关键字段。
 type WorkNFOMeta struct {
-	Title  string
-	TMDBID string
-	Year   *int
+	Title    string
+	TMDBID   string
+	Year     *int
+	Overview string
+	Rating   float64
+	Genres   []string
+	Actors   []nfoActor
 }
 
 var nfoRootCloseRe = regexp.MustCompile(`(?i)</(?:movie|tvshow)\s*>`)
@@ -177,8 +181,12 @@ func readWorkNFOMeta(w Work, mediaType string) (WorkNFOMeta, bool) {
 			continue
 		}
 		meta := WorkNFOMeta{
-			Title:  strings.TrimSpace(nfo.Title),
-			TMDBID: strings.TrimSpace(nfo.TMDBID),
+			Title:    strings.TrimSpace(nfo.Title),
+			TMDBID:   strings.TrimSpace(nfo.TMDBID),
+			Overview: strings.TrimSpace(nfo.Plot),
+			Rating:   nfoBestRating(nfo),
+			Genres:   nfoGenreNames(nfo.Genres),
+			Actors:   nfo.Actors,
 		}
 		if y, err := strconv.Atoi(strings.TrimSpace(nfo.Year)); err == nil && y > 0 {
 			meta.Year = &y
@@ -186,6 +194,45 @@ func readWorkNFOMeta(w Work, mediaType string) (WorkNFOMeta, bool) {
 		return meta, meta.Title != "" || meta.TMDBID != ""
 	}
 	return WorkNFOMeta{}, false
+}
+
+// nfoBestRating 取 NFO 里的评分（优先 <ratings>，其次 <rating>）。
+func nfoBestRating(nfo workNFO) float64 {
+	if nfo.Ratings != nil {
+		for _, r := range nfo.Ratings.Entries {
+			if v, err := strconv.ParseFloat(strings.TrimSpace(r.Value), 64); err == nil && v > 0 {
+				return v
+			}
+		}
+	}
+	if v, err := strconv.ParseFloat(strings.TrimSpace(nfo.Rating), 64); err == nil && v > 0 {
+		return v
+	}
+	return 0
+}
+
+func nfoGenreNames(in []string) []string {
+	out := make([]string, 0, len(in))
+	for _, g := range in {
+		g = strings.TrimSpace(g)
+		if g != "" {
+			out = append(out, g)
+		}
+	}
+	return out
+}
+
+// readEpisodeNFOTitle 读取分集 NFO 的标题与播出日期（不存在或解析失败返回空）。
+func readEpisodeNFOTitle(path string) (title, aired string) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return "", ""
+	}
+	var ep episodeNFO
+	if xml.Unmarshal(data, &ep) != nil {
+		return "", ""
+	}
+	return strings.TrimSpace(ep.Title), strings.TrimSpace(ep.Aired)
 }
 
 func buildWorkNFO(mediaType, title, tmdbID, plot string, year *int, rating float64, genres []string, actors []nfoActor) workNFO {

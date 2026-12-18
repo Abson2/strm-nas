@@ -30,6 +30,7 @@ type Settings struct {
 	ClearLogo         bool     `json:"clearlogo"`
 	EpisodeInfo       bool     `json:"episode_info"`
 	ExcludeDirs       []string `json:"exclude_dirs"`
+	TrashDir          string   `json:"trash_dir"`
 	Watch             bool     `json:"watch"`
 	PollIntervalSec   int      `json:"poll_interval_sec"`
 	DebounceMS        int      `json:"debounce_ms"`
@@ -64,6 +65,7 @@ func Normalize(in Settings) Settings {
 	out.TMDBApiBase = strings.TrimRight(strings.TrimSpace(out.TMDBApiBase), "/")
 	out.TMDBImageBase = strings.TrimRight(strings.TrimSpace(out.TMDBImageBase), "/")
 	out.TMDBProxy = strings.TrimSpace(out.TMDBProxy)
+	out.TrashDir = strings.TrimSpace(out.TrashDir)
 	if out.TMDBLanguage == "" {
 		out.TMDBLanguage = "zh-CN"
 	}
@@ -177,6 +179,9 @@ func merge(base, over Settings) Settings {
 	if over.ExcludeDirs != nil {
 		out.ExcludeDirs = over.ExcludeDirs
 	}
+	if strings.TrimSpace(over.TrashDir) != "" {
+		out.TrashDir = over.TrashDir
+	}
 	out.Watch = over.Watch
 	if over.PollIntervalSec > 0 {
 		out.PollIntervalSec = over.PollIntervalSec
@@ -238,6 +243,7 @@ func (s *Store) applyEnv(getenv func(string) string) {
 		s.env.ExcludeDirs = parts
 		s.locked["exclude_dirs"] = true
 	}
+	setStr("TRASH_DIR", "trash_dir", func(c *Settings, v string) { c.TrashDir = v })
 	setBool("WATCH", "watch", func(c *Settings, v bool) { c.Watch = v })
 	setInt("POLL_INTERVAL", "poll_interval_sec", func(c *Settings, v int) { c.PollIntervalSec = v })
 	setInt("DEBOUNCE_MS", "debounce_ms", func(c *Settings, v int) { c.DebounceMS = v })
@@ -248,7 +254,7 @@ func (s *Store) applyEnv(getenv func(string) string) {
 
 func lookupEnv(env string, _ *Store) (string, bool) {
 	raw, ok := os.LookupEnv(env)
-	if !ok {
+	if !ok || strings.TrimSpace(raw) == "" {
 		return "", false
 	}
 	return raw, true
@@ -324,6 +330,9 @@ func (s *Store) effectiveLocked() Settings {
 	if s.locked["exclude_dirs"] {
 		out.ExcludeDirs = s.env.ExcludeDirs
 	}
+	if s.locked["trash_dir"] {
+		out.TrashDir = s.env.TrashDir
+	}
 	if s.locked["watch"] {
 		out.Watch = s.env.Watch
 	}
@@ -379,6 +388,9 @@ func (s *Store) Update(in Settings) (Settings, error) {
 	}
 	if !s.locked["exclude_dirs"] {
 		cur.ExcludeDirs = in.ExcludeDirs
+	}
+	if !s.locked["trash_dir"] {
+		cur.TrashDir = in.TrashDir
 	}
 	if !s.locked["watch"] {
 		cur.Watch = in.Watch

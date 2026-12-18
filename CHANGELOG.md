@@ -4,10 +4,21 @@
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-18
+
+### Added
+
+- **回收站（防误删）**：删除媒体、删单集、清除刮削或「取消匹配并完成」时，刮削产物按原相对路径移入回收站（默认 `<数据目录>/trash`，支持 `trash_dir` / `TRASH_DIR` 自定义），跨文件系统自动复制后删源，重名追加时间戳；只移动刮削产物，绝不移动 `.strm` 与字幕；库内回收站自动排除扫描
+- **LitePan 风格海报墙看板**：搜索、类型 / 状态（已刮削 / 匹配存疑 / 待刮削）/ 目录 / 追更中筛选、添加时间与上映年份排序、无限加载；作品详情（海报预览、评分、类型、简介、演职人员、分集列表、刮削信息、上一部 / 下一部）；重新匹配（TMDB 搜索候选 + 海报，支持纯数字 TMDB ID）、重新刮削、确认当前匹配、标记完成 / 恢复、设为完结 / 取消完结、取消匹配并完成；命名提示
+- **看板 API**：`GET /api/items/detail`、`GET /api/dirs`、`GET /api/tmdb/search`、`GET /api/tmdb/image`、`POST /api/items/confirm`、`POST /api/items/finish`；`/api/items` 支持 `status` 分组、`dir`、`tv_state` 与 `added_desc` / `added_asc` / `year_asc` 排序
+- 设置面板新增「回收站目录」，环境变量 `TRASH_DIR` 可锁定
+
 ### Changed
 
 - Docker 标签规则：`latest` 只跟随正式发布标签，`main` 分支推送仅更新 `:main`；开发构建的版本号显示为 `dev-<commit>`
 - 默认镜像地址指向官方镜像 `abson2/strm-nas`
+- 环境变量为空白值时不再锁定对应面板字段（例如 `TMDB_API_KEY=` 留空时仍可在面板填写）
+- README、仓库简介与 `docker-compose.yml` 精简重写为简短中文版
 
 ## [0.1.0] - 2026-12-18
 

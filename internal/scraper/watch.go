@@ -22,7 +22,7 @@ func (m *Manager) watchLoop(ctx context.Context) {
 	}
 	defer watcher.Close()
 
-	if err := addWatchRecursive(watcher, m.root, normalizeExcludeDirs(m.st.Get().ExcludeDirs)); err != nil {
+	if err := addWatchRecursive(watcher, m.root, normalizeExcludeDirs(m.excludeDirsForScan(m.st.Get()))); err != nil {
 		m.log.Warnf("添加监听目录失败：%v", err)
 	}
 	if m.st.Get().Watch {
@@ -71,13 +71,13 @@ func (m *Manager) watchLoop(ctx context.Context) {
 				continue
 			}
 			relSlash := filepath.ToSlash(rel)
-			if isExcludedRel(relSlash, normalizeExcludeDirs(cfg.ExcludeDirs)) {
+			if isExcludedRel(relSlash, normalizeExcludeDirs(m.excludeDirsForScan(cfg))) {
 				continue
 			}
 			if ev.Has(fsnotify.Create) {
 				if info, serr := os.Stat(ev.Name); serr == nil && info.IsDir() {
 					// 即使当前关闭了监听也要把新目录纳入监视，保证之后在设置里重新启用时不留盲区
-					_ = addWatchRecursive(watcher, ev.Name, normalizeExcludeDirs(cfg.ExcludeDirs))
+					_ = addWatchRecursive(watcher, ev.Name, normalizeExcludeDirs(m.excludeDirsForScan(cfg)))
 					if cfg.Watch {
 						resetTimer()
 					}
