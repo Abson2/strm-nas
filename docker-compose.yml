@@ -1,7 +1,7 @@
 # STRM-nas 部署文件（Docker Compose v2）
 #
 # 用法：
-#   cp .env.example .env    # 修改 DOCKERHUB_USER / STRM_MEDIA_PATH / PUID / PGID / TMDB_API_KEY
+#   cp .env.example .env    # 至少改 STRM_MEDIA_PATH / PUID / PGID，按需填 TMDB_API_KEY
 #   docker compose up -d
 #
 # 变量说明与各 NAS 示例见 README.md 的「Docker Compose 部署」章节。
@@ -10,7 +10,8 @@
 
 services:
   strm-nas:
-    image: ${DOCKERHUB_USER:-yourdockerhub}/strm-nas:${TAG:-latest}
+    # 默认拉取官方镜像 abson2/strm-nas；改用自己转推的镜像时设置 DOCKERHUB_USER
+    image: ${DOCKERHUB_USER:-abson2}/strm-nas:${TAG:-latest}
     # build: .
     container_name: strm-nas
     restart: unless-stopped

@@ -37,7 +37,7 @@
 - **演练模式**：`DRY_RUN=true` 只记日志，不写、不删任何文件
 - **Web 面板**：统计卡筛选、海报墙、日志、重新刮削 / 手动匹配 / 标为完成 / 清除、全部设置可视化修改
 
-镜像：`<你的DockerHub用户名>/strm-nas:<TAG>`（由 GitHub Actions 自动构建 `linux/amd64` + `linux/arm64`，见 [版本管理](#版本管理与升级)）。也可以不用 Docker，直接下载 [GitHub Releases](https://github.com/Abson2/strm-nas/releases) 里的二进制。
+镜像：`abson2/strm-nas:<TAG>`（[Docker Hub](https://hub.docker.com/r/abson2/strm-nas)，由 GitHub Actions 自动构建 `linux/amd64` + `linux/arm64`，见 [版本管理](#版本管理与升级)）。也可以不用 Docker，直接下载 [GitHub Releases](https://github.com/Abson2/strm-nas/releases) 里的二进制。
 
 ## 快速开始：Docker Compose 部署（推荐）
 
@@ -74,7 +74,7 @@ vi .env
 一份最小可用配置：
 
 ```dotenv
-DOCKERHUB_USER=yourdockerhub
+DOCKERHUB_USER=abson2
 STRM_MEDIA_PATH=/volume1/影视/strm
 STRM_DATA_PATH=./data
 STRM_NAS_PORT=8666
@@ -84,11 +84,11 @@ TAG=0.1.0
 TMDB_API_KEY=你的TMDB_KEY
 ```
 
-`DOCKERHUB_USER`、`STRM_MEDIA_PATH` 必改；其余按需。`.env` 里每行只写 `KEY=值`，注释单独成行，兼容各类 NAS 的 Compose 面板。`TMDB_API_KEY` 也可先留空，启动后在面板里填。
+`STRM_MEDIA_PATH` 必改；`DOCKERHUB_USER` 默认 `abson2`（官方镜像，留空即用默认值），只有你想改拉自己构建/转推的镜像时才需要改。`.env` 里每行只写 `KEY=值`，注释单独成行，兼容各类 NAS 的 Compose 面板。`TMDB_API_KEY` 也可先留空，启动后在面板里填。
 
 | 变量 | 必填 | 默认值 | 说明 |
 | --- | --- | --- | --- |
-| `DOCKERHUB_USER` | 是 | `yourdockerhub` | 镜像所属的 Docker Hub 用户名，镜像 = `<用户名>/strm-nas:<TAG>` |
+| `DOCKERHUB_USER` | 否 | `abson2` | 镜像所属的 Docker Hub 用户名，镜像 = `<用户名>/strm-nas:<TAG>`；默认即官方镜像 |
 | `STRM_MEDIA_PATH` | 是 | `./media` | NAS 上 `.strm` 影视库根目录，容器内挂载到 `/media`，**必须可写** |
 | `STRM_DATA_PATH` | 否 | `./data` | 持久化目录，存放 `state.json` 与 `settings.json`，挂载到 `/app/data` |
 | `STRM_NAS_PORT` | 否 | `8666` | 面板/API 暴露到宿主机的端口 |
@@ -136,7 +136,7 @@ Web 面板已启动：http://0.0.0.0:8666
 ```yaml
 services:
   strm-nas:
-    image: ${DOCKERHUB_USER:-yourdockerhub}/strm-nas:${TAG:-latest}
+    image: ${DOCKERHUB_USER:-abson2}/strm-nas:${TAG:-latest}
     # 本地自行构建镜像时改用 build：
     # build: .
     container_name: strm-nas
@@ -191,7 +191,7 @@ docker run -d --name strm-nas \
   -e TZ=Asia/Shanghai \
   -v /volume1/影视/strm:/media \
   -v /volume1/docker/strm-nas/data:/app/data \
-  yourdockerhub/strm-nas:0.1.0
+  abson2/strm-nas:0.1.0
 ```
 
 ### 方式 C：直接下载二进制或源码运行
@@ -414,7 +414,7 @@ Docker Hub 推送需要在 GitHub 仓库 **Settings → Secrets and variables �
 - **TMDB Key 填了还是不工作**：看日志错误（401 = Key 无效，404 = ID 不存在，429 = 限速会自动重试）；国内网络可配 `TMDB_PROXY` 或反代 `TMDB_API_BASE` / `TMDB_IMAGE_BASE`
 - **想把已有 NFO 整体重写**：面板点该作品的"重新刮削"，或在设置里把写入模式设为 `overwrite`（自动任务仍只补缺）
 - **改设置后什么时候生效**：保存即生效，并自动清空失败退避、触发一次对账
-- **找不到镜像 / 拉取失败**：先确认 `DOCKERHUB_USER` 拼写正确且全小写；`TAG` 用具体版本号或 `latest`；确认仓库 Actions 已成功推送（需配置两个 Docker Hub secrets）
+- **找不到镜像 / 拉取失败**：先确认 [Docker Hub](https://hub.docker.com/r/abson2/strm-nas) 上存在该 `TAG`（如 `0.1.0` 或 `latest`）；若你设置了自定义 `DOCKERHUB_USER`，确认拼写正确且全小写；镜像由仓库 Actions 自动推送
 - **端口被占用**：改 `.env` 的 `STRM_NAS_PORT`（只影响宿主机端口，容器内仍是 8666）
 
 ## 开发与发布
