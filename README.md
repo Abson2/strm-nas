@@ -74,15 +74,17 @@ vi .env
 一份最小可用配置：
 
 ```dotenv
-DOCKERHUB_USER=yourdockerhub          # 换成你的 Docker Hub 用户名（全小写）
-STRM_MEDIA_PATH=/volume1/影视/strm     # 你的 .strm 影视库根目录
-STRM_DATA_PATH=./data                 # 状态与设置持久化目录
-STRM_NAS_PORT=8666                    # 面板端口
-PUID=1000                             # 写文件用户（对媒体目录有写权限）
+DOCKERHUB_USER=yourdockerhub
+STRM_MEDIA_PATH=/volume1/影视/strm
+STRM_DATA_PATH=./data
+STRM_NAS_PORT=8666
+PUID=1000
 PGID=1000
-TAG=0.1.0                             # 固定版本，见「版本管理与升级」
-TMDB_API_KEY=你的TMDB_KEY             # 可留空，稍后在面板里填
+TAG=0.1.0
+TMDB_API_KEY=你的TMDB_KEY
 ```
+
+`DOCKERHUB_USER`、`STRM_MEDIA_PATH` 必改；其余按需。`.env` 里每行只写 `KEY=值`，注释单独成行，兼容各类 NAS 的 Compose 面板。`TMDB_API_KEY` 也可先留空，启动后在面板里填。
 
 | 变量 | 必填 | 默认值 | 说明 |
 | --- | --- | --- | --- |
