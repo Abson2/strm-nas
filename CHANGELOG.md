@@ -4,6 +4,11 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Docker 标签规则：`latest` 只跟随正式发布标签，`main` 分支推送仅更新 `:main`；开发构建的版本号显示为 `dev-<commit>`
+- 默认镜像地址指向官方镜像 `abson2/strm-nas`
+
 ## [0.1.0] - 2026-12-18
 
 首个公开版本。

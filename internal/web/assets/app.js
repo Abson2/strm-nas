@@ -151,7 +151,13 @@
       state.dryRun = !!d.dry_run;
       $("rootPath").textContent = d.root || "";
       var ver = d.version || "dev";
-      $("appVersion").textContent = ver === "dev" ? "" : (ver.charAt(0) === "v" ? ver : "v" + ver);
+      if (ver === "dev") {
+        $("appVersion").textContent = "";
+      } else if (/^\d/.test(ver)) {
+        $("appVersion").textContent = "v" + ver;
+      } else {
+        $("appVersion").textContent = ver;
+      }
       renderPill(d.progress || {});
       renderProgress(d.progress || {});
       renderStats(d.stats || {});
