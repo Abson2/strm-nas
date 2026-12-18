@@ -67,6 +67,10 @@ type Manager struct {
 	progMu sync.Mutex
 	prog   Progress
 
+	// cacheMu 保护 scanCache（目录扫描缓存，参见 scan.go）
+	cacheMu   sync.Mutex
+	scanCache *scanCache
+
 	scanTrigger chan string
 
 	ctx    context.Context
@@ -90,6 +94,7 @@ func NewManager(root, dataDir string, st *settings.Store, log *logbuf.Logger) (*
 		queued:      map[string]*Job{},
 		wake:        make(chan struct{}, 1),
 		scanTrigger: make(chan string, 1),
+		scanCache:   loadScanCache(filepath.Join(dataDir, scanCacheFileName), root),
 	}
 	return m, nil
 }
@@ -243,9 +248,24 @@ func (m *Manager) workerLoop(ctx context.Context) {
 			return
 		}
 		m.processJob(ctx, job)
-		// 每个任务结束后对账一次，把新产生的状态同步到列表/后续任务
-		m.TriggerScan("after-job")
+		// 队列排空后再对账一次：批量任务只触发一次，避免每个任务结束都扫盘
+		m.queueMu.Lock()
+		pending := len(m.queue)
+		m.queueMu.Unlock()
+		if pending == 0 {
+			m.TriggerScan("after-job")
+		}
 	}
+}
+
+// scanUsesCache 高频后台对账优先复用目录缓存（只看目录 mtime 有变化的目录）；
+// 启动、手动触发、设置变更、监听事件等仍强制完整读取，保证及时性。
+func scanUsesCache(reason string) bool {
+	switch reason {
+	case "poll", "watch", "after-job":
+		return true
+	}
+	return false
 }
 
 // Reconcile 全量对账：扫描磁盘、清理已删除媒体的刮削产物、刷新状态、为新/变更作品排队。
@@ -259,7 +279,7 @@ func (m *Manager) Reconcile(ctx context.Context, reason string) error {
 		p.LastScanReason = reason
 	})
 
-	works, err := ScanWorks(m.root, m.excludeDirsForScan(cfg))
+	works, err := m.scanWorks(cfg, !scanUsesCache(reason))
 	if err != nil {
 		m.setProgress(func(p *Progress) {
 			p.Scanning = false
@@ -471,7 +491,7 @@ func (m *Manager) processJob(parent context.Context, job *Job) {
 		p.Current = ""
 	})
 
-	works, err := ScanWorks(m.root, m.excludeDirsForScan(cfg))
+	works, err := m.scanWorks(cfg, false)
 	if err != nil {
 		m.failJob(job, nil, fmt.Errorf("扫描目录失败：%w", err))
 		return
@@ -799,7 +819,7 @@ func (m *Manager) ClearGenerated(key string) error {
 	defer m.opMu.Unlock()
 	cfg := m.st.Get()
 
-	works, _ := ScanWorks(m.root, m.excludeDirsForScan(cfg))
+	works, _ := m.scanWorks(cfg, false)
 	var w *Work
 	for i := range works {
 		if works[i].Key == key {

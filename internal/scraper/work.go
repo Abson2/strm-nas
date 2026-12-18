@@ -34,10 +34,11 @@ type Work struct {
 	DisplayName string
 }
 
-// ScanWorks 扫描库根下所有 .strm 并按作品分组。excludeDirs 为相对库根的排除目录。
+// ScanWorks 扫描库根下所有 .strm 并按作品分组（全量遍历，不走缓存）。
+// excludeDirs 为相对库根的排除目录。带缓存版本见 (*Manager).scanWorks。
 func ScanWorks(root string, excludeDirs []string) ([]Work, error) {
 	excludes := normalizeExcludeDirs(excludeDirs)
-	var entries []struct{ abs, rel string }
+	var entries []scanEntry
 	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			// 单个目录不可读时不中断整个扫描
@@ -66,13 +67,17 @@ func ScanWorks(root string, excludeDirs []string) ([]Work, error) {
 		if isExcludedRel(relSlash, excludes) {
 			return nil
 		}
-		entries = append(entries, struct{ abs, rel string }{path, relSlash})
+		entries = append(entries, scanEntry{abs: path, rel: relSlash})
 		return nil
 	})
 	if err != nil {
 		return nil, err
 	}
+	return buildWorksFromEntries(root, entries), nil
+}
 
+// buildWorksFromEntries 将扫描到的 .strm 条目按作品分组（与扫描方式无关的公共逻辑）。
+func buildWorksFromEntries(root string, entries []scanEntry) []Work {
 	byKey := map[string]*Work{}
 	order := make([]string, 0, len(entries))
 	for _, e := range entries {
@@ -116,7 +121,7 @@ func ScanWorks(root string, excludeDirs []string) ([]Work, error) {
 		works = append(works, *w)
 	}
 	sort.Slice(works, func(i, j int) bool { return works[i].Key < works[j].Key })
-	return works, nil
+	return works
 }
 
 func sortByRel(w *Work) {

@@ -104,7 +104,7 @@ func (m *Manager) WorkDetail(key string) (*ItemDetail, error) {
 	}
 
 	cfg := m.st.Get()
-	works, _ := ScanWorks(m.root, m.excludeDirsForScan(cfg))
+	works, _ := m.scanWorks(cfg, false)
 	var w *Work
 	for i := range works {
 		if works[i].Key == key {
